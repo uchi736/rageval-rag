@@ -1,0 +1,39 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Environment
+.env
+
+# Data (gitignore intermediate artifacts; keep seeds and reviewed)
+data/*
+!data/seeds/
+!data/reviewed/
+
+# Claude local settings
+.claude/
+
+# IDE
+.vscode/
+.idea/
+
+# Node (webui)
+node_modules/
+
+# Pytest
+.pytest_cache/
+
+# Scratch logs and refs (session artifacts)
+_tmp_*.log
+_tmp_*.txt
+
+# PowerShell が誤生成するキャッシュ (作業ディレクトリ誤りで混入)
+Microsoft/
+**/Microsoft/Windows/
