@@ -65,11 +65,13 @@ def api_meta() -> dict[str, Any]:
 
 
 @app.get("/api/items")
-def api_items(path: str, track: str = "all") -> dict[str, Any]:
-    """QA JSONL の読み込み。path は data/ からの相対 (dir / file / glob)。"""
-    if track not in ("all", "general", "kg_poc"):
-        raise HTTPException(status_code=400, detail=f"不正な track: {track}")
-    return load_items(_data_root(), path, track)
+def api_items(path: str) -> dict[str, Any]:
+    """QA JSONL の読み込み。path は data/ からの相対 (dir / file / glob)。
+
+    ビルド済みの webui/dist は分割前の版で、track を付けて呼ぶ。未知の
+    クエリ引数は FastAPI が無視するので、track の値に関係なく全件を返す。
+    """
+    return load_items(_data_root(), path)
 
 
 class EvidenceRequest(BaseModel):

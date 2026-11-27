@@ -1067,7 +1067,7 @@ def drop_solved_cmd(
     typer.echo(f"[drop-solved] {len(kept)} 問 → {out_path}")
 
 
-def _launch_review_ui(in_path: str, out: Path, chunks: Path, reviewer: str, track: str) -> None:
+def _launch_review_ui(in_path: str, out: Path, chunks: Path, reviewer: str) -> None:
     module_path = Path(__file__).resolve().parent / "review_app.py"
     cmd = [
         sys.executable,
@@ -1084,8 +1084,6 @@ def _launch_review_ui(in_path: str, out: Path, chunks: Path, reviewer: str, trac
         str(chunks),
         "--reviewer",
         reviewer,
-        "--track",
-        track,
     ]
     subprocess.run(cmd, check=False)
 
@@ -1096,28 +1094,13 @@ def review(
     out: Path = typer.Option(Path("data/reviewed"), help="Output dir"),
     chunks: Path = typer.Option(Path("data/chunks"), help="Chunks dir (for anchor display)"),
     reviewer: str = typer.Option("unknown"),
-    track: str = typer.Option(
-        "general", "--track",
-        help="どの track の QA を表示するか: general | kg_poc | all (既定: general)",
-    ),
 ) -> None:
-    """Launch the Streamlit review UI for general-track QAs (既定)."""
-    _launch_review_ui(in_path, out, chunks, reviewer, track)
-
-
-@app.command("review-kg")
-def review_kg(
-    in_path: str = typer.Option(..., "--in", help="Filtered JSONL path or glob"),
-    out: Path = typer.Option(Path("data/reviewed"), help="Output dir"),
-    chunks: Path = typer.Option(Path("data/chunks"), help="Chunks dir (for anchor display)"),
-    reviewer: str = typer.Option("unknown"),
-) -> None:
-    """KG-PoC track 専用レビューUI (KG QA だけ表示・KG専用チェックリスト)."""
-    _launch_review_ui(in_path, out, chunks, reviewer, "kg_poc")
+    """Launch the Streamlit review UI."""
+    _launch_review_ui(in_path, out, chunks, reviewer)
 
 
 def _launch_stats_ui(
-    in_path: str, track: str, reviewed_out: Path, chunks: Path, reviewer: str,
+    in_path: str, reviewed_out: Path, chunks: Path, reviewer: str,
 ) -> None:
     module_path = Path(__file__).resolve().parent / "stats_app.py"
     cmd = [
@@ -1129,8 +1112,6 @@ def _launch_stats_ui(
         "--",
         "--in",
         in_path,
-        "--track",
-        track,
         "--reviewed-out",
         str(reviewed_out),
         "--chunks",
@@ -1146,18 +1127,14 @@ def stats(
     in_path: str = typer.Option(
         "data/raw", "--in", help="QA JSONL file, directory, or glob (any stage)"
     ),
-    track: str = typer.Option(
-        "general", "--track",
-        help="どの track の QA を表示するか: general | kg_poc | all (既定: general)",
-    ),
     reviewed_out: Path = typer.Option(Path("data/reviewed"), "--reviewed-out",
         help="レビュー保存先 (レビュータブ用)"),
     chunks: Path = typer.Option(Path("data/chunks"), "--chunks",
         help="チャンクディレクトリ (元チャンク表示用)"),
     reviewer: str = typer.Option("unknown", "--reviewer"),
 ) -> None:
-    """Launch the Streamlit dashboard (既定: general track, レビュータブ統合)."""
-    _launch_stats_ui(in_path, track, reviewed_out, chunks, reviewer)
+    """Launch the Streamlit dashboard (レビュータブ統合)."""
+    _launch_stats_ui(in_path, reviewed_out, chunks, reviewer)
 
 
 @app.command()
@@ -1172,7 +1149,7 @@ def web(
 ) -> None:
     """React 版 Web UI (ダッシュボード + レビュー) を起動する。
 
-    データセット・トラック・チャンクディレクトリは画面上で切り替えられる。
+    データセット・チャンクディレクトリは画面上で切り替えられる。
     レビューの書き込み先は Streamlit 版と同じ data/reviewed/<元ファイル名>。
     """
     from .webapi.app import run_server
@@ -1180,19 +1157,6 @@ def web(
         host=host, port=port, data_root=data_root,
         reviewer=reviewer, open_browser=open_browser,
     )
-
-
-@app.command("stats-kg")
-def stats_kg(
-    in_path: str = typer.Option(
-        "data/raw", "--in", help="QA JSONL file, directory, or glob (any stage)"
-    ),
-    reviewed_out: Path = typer.Option(Path("data/reviewed"), "--reviewed-out"),
-    chunks: Path = typer.Option(Path("data/chunks"), "--chunks"),
-    reviewer: str = typer.Option("unknown", "--reviewer"),
-) -> None:
-    """KG-PoC track 専用ダッシュボード (KG QA のみ + KG向けタブ構成)."""
-    _launch_stats_ui(in_path, "kg_poc", reviewed_out, chunks, reviewer)
 
 
 if __name__ == "__main__":

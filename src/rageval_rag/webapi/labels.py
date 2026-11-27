@@ -1,14 +1,13 @@
 """表示ラベル・目標値の正本 (Streamlit 版と Web 版が共有する1枚の表)。
 
-値の定義そのものは aspects.py (25観点・カテゴリ) / tracks/kg_poc.py (KG 3軸) /
-schema.py (列挙・診断3軸の項目) が正本で、ここは **その正本から並びを導き、
-日本語の表示名だけを持つ**。
+値の定義そのものは aspects.py (25観点・カテゴリ) / schema.py (列挙・診断3軸の項目)
+が正本で、ここは **その正本から並びを導き、日本語の表示名だけを持つ**。
 
 2026-08-08 の監査 (rank 37/38/39) まで、同じ表が review_app・stats_app・ここの
 2〜3箇所に手書きされていた。schema.py に項目を足しても両画面のラベル表に足すまで
 無警告で捨てられ、カテゴリを足すと絞り込みの初期値から漏れて件数だけが静かに減り、
-減点式チェックリストは Web 側だけ f_join (別文書の同番号の同一視) を持つという
-食い違いが実際に起きていた。以後は両画面ともこの表だけを読む。並びを `get_args`
+減点式チェックリストの項目が画面ごとに違うという食い違いが実際に起きていた。
+以後は両画面ともこの表だけを読む。並びを `get_args`
 から導くのは、値が増えたときに画面が黙って落とさないため。表示名を足し忘れた
 場合は英語の値がそのまま出る (落とさない) 上で、tests/test_webapi.py の
 キー集合の凍結試験が落ちる。
@@ -40,29 +39,11 @@ from rageval_rag.schema import (
     EvidenceStrictness,
     LeakageVerdict,
     OutputType,
-    QAItem,
     RAGAnswerMatch,
     ReasoningComplexity,
     RetrievalDifficulty,
     ReviewStatus,
     SourceStructure,
-)
-from rageval_rag.tracks.kg_poc import (
-    ALL_KG_EVAL_BUCKETS,
-    ALL_KG_NOVELTY,
-    ALL_KG_QUERY_TYPES,
-    ALL_KG_RELATION_CATEGORIES,
-    ALL_LLM_KNOWLEDGE,
-    CERTIFICATION_STATE_LABELS,
-    CERTIFICATION_STATES,
-    KG_EVAL_BUCKET_LABELS,
-    KG_NOVELTY_DESCRIPTIONS,
-    KG_NOVELTY_LABELS,
-    KG_QUERY_TYPE_DESCRIPTIONS,
-    KG_QUERY_TYPE_LABELS,
-    KG_RELATION_CATEGORY_DESCRIPTIONS,
-    KG_RELATION_CATEGORY_LABELS,
-    LLM_KNOWLEDGE_LABELS,
 )
 
 # ---------------- 並び (すべて Literal から導出する) ----------------
@@ -111,45 +92,6 @@ EVIDENCE_LABELS = {
     "hier-ref":    "単一根拠",
     "coord-ref":   "並列根拠",
     "multi-ref":   "複数根拠厳密",
-}
-
-# ---------------- KG-PoC の派生軸 (設計書3章・4-2・5章, 2026-11-13) ----------------
-# 集計区分・認定の状態・関係の種類の値と表示名の正本は tracks/kg_poc.py。ここは並べて
-# 配るだけ。判定 (どの区分か・どの状態か) は webapi/service.kg_derived_fields が
-# Python 側で済ませて項目に載せるので、画面は同じ論理を書き直さない。
-
-# 集計区分の定義文。型の行は型の定義文をそのまま引き、系統の行 (グラフに無い参照・
-# おとり) だけをここで持つ。系統の問いは型の札を借りているので (おとり = 否定・網羅、
-# kg_missing = multi_hop / single_fact)、型の定義文を出すと確かめている力を取り違える。
-# 系統を kg_poc に足して定義文を書き忘れると空文字になり、凍結試験が落ちる。
-_SOURCE_BUCKET_DESCRIPTIONS: dict[str, str] = {
-    "kg_missing": "文書名と条番号で明示的に参照しているのに、知識グラフに繋がりが無い対。"
-                  "グラフの拾いもらしを測る (常に認定)",
-    "kg_decoy":   "似ているが、参照もグラフ上の繋がりも無い対。関係が無いと断る (棄権する) "
-                  "のが正解 (常に認定)",
-}
-KG_EVAL_BUCKET_DESCRIPTIONS: dict[str, str] = {
-    b: KG_QUERY_TYPE_DESCRIPTIONS.get(b) or _SOURCE_BUCKET_DESCRIPTIONS.get(b, "")
-    for b in ALL_KG_EVAL_BUCKETS
-}
-
-
-def _literal_values(annotation: Any) -> tuple[str, ...]:
-    """Optional[Literal[...]] の注釈から Literal の値だけを取り出す。"""
-    out: list[str] = []
-    for arg in get_args(annotation):
-        if arg is type(None):
-            continue
-        inner = get_args(arg)
-        out.extend(inner if inner else [arg])
-    return tuple(out)
-
-
-# 出題元のコーパス (QAItem.corpus)。並びは schema の注釈から導く。
-ALL_CORPUS: tuple[str, ...] = _literal_values(QAItem.model_fields["corpus"].annotation)
-CORPUS_LABELS = {
-    "plant":     "プラント文書",
-    "synthetic": "合成文書",
 }
 
 # ---------------- 診断3軸 (項目の正本は schema.py のモデル) ----------------
@@ -234,25 +176,8 @@ TARGETS: dict[str, Any] = {
 
 # ---------------- レビュー時の減点式チェックリスト ----------------
 # review_app._checklist_groups もここを読む (2026-08-08 一本化)。
-
-CHECKLIST_KG = [
-    {"group": "根拠の検証", "items": [
-        {"key": "f_inf", "label": "回答が引用範囲を超えて推測している", "desc": "引用に無い事実・数値・結論を回答が含む"},
-        {"key": "f_mis", "label": "引用が原文と一致していない", "desc": "✗印の引用がある / 黄色の箇所と食い違う"},
-        {"key": "f_irr", "label": "根拠チャンクが質問と無関係", "desc": "別の話題のチャンクを根拠にしている"},
-        {"key": "f_join", "label": "引用同士の結合が正当でない", "desc": "別文書の同番号 (第N条・様式第N・別表N) を同一視していないか。第N条がどの文書の条文かを必ず確認"},
-    ]},
-    {"group": "KG適性の検証", "items": [
-        {"key": "f_single", "label": "単一チャンク／キーワード一致で解けてしまう", "desc": "ベクター検索だけで届く問い (基準点用の single_fact なら指摘不要)"},
-        {"key": "f_norel", "label": "エンティティ間の関係をたどる必要がない", "desc": "規定→例外→条件のような辿りが無い"},
-        {"key": "f_noagg", "label": "集約・多段推論の要素がない", "desc": "クエリ型タグ (集約/マルチホップ等) に実態が伴わない"},
-    ]},
-    {"group": "品質の検証", "items": [
-        {"key": "f_amb", "label": "質問が一意に解釈できない", "desc": "複数の読み方ができる / 対象が曖昧"},
-        {"key": "f_ans", "label": "回答に過不足がある", "desc": "誤り・抜け・余計な付け足し"},
-        {"key": "f_diff", "label": "難易度根拠が妥当でない", "desc": "難易度タグや説明が実態と合わない"},
-    ]},
-]
+# 配信する JSON の鍵名 checklist_general は、ビルド済みの webui/dist が参照する
+# 名前なので変えない。
 
 CHECKLIST_GENERAL = [
     {"group": "根拠の検証", "items": [
@@ -272,9 +197,9 @@ CHECKLIST_GENERAL = [
 ]
 
 
-def checklist_for(*, is_kg: bool) -> list[dict[str, Any]]:
-    """減点式チェックリストを track ごとに引く (Streamlit / Web 共通の入口)。"""
-    return CHECKLIST_KG if is_kg else CHECKLIST_GENERAL
+def checklist() -> list[dict[str, Any]]:
+    """減点式チェックリスト (Streamlit / Web 共通の入口)。"""
+    return CHECKLIST_GENERAL
 
 
 def build_labels() -> dict[str, Any]:
@@ -304,27 +229,6 @@ def build_labels() -> dict[str, Any]:
         "all_rag_answer_match": list(ALL_RAG_ANSWER_MATCH),
         "all_output_type": list(ALL_OUTPUT_TYPE),
         "all_evidence_strictness": list(ALL_EVIDENCE_STRICTNESS),
-        "all_kg_query_types": list(ALL_KG_QUERY_TYPES),
-        "kg_query_type_labels": dict(KG_QUERY_TYPE_LABELS),
-        "kg_query_type_descriptions": dict(KG_QUERY_TYPE_DESCRIPTIONS),
-        "all_kg_novelty": list(ALL_KG_NOVELTY),
-        "kg_novelty_labels": dict(KG_NOVELTY_LABELS),
-        "kg_novelty_descriptions": dict(KG_NOVELTY_DESCRIPTIONS),
-        "all_llm_knowledge": list(ALL_LLM_KNOWLEDGE),
-        "llm_knowledge_labels": dict(LLM_KNOWLEDGE_LABELS),
-        # KG-PoC の派生軸 (2026-11-13)。KG タブの行列の行は集計区分で引く
-        # (おとりが否定・網羅に、kg_missing が multi_hop に混ざらないように)。
-        "all_kg_eval_buckets": list(ALL_KG_EVAL_BUCKETS),
-        "kg_eval_bucket_labels": dict(KG_EVAL_BUCKET_LABELS),
-        "kg_eval_bucket_descriptions": dict(KG_EVAL_BUCKET_DESCRIPTIONS),
-        "all_certification_states": list(CERTIFICATION_STATES),
-        "certification_state_labels": dict(CERTIFICATION_STATE_LABELS),
-        "all_kg_relation_categories": list(ALL_KG_RELATION_CATEGORIES),
-        "kg_relation_category_labels": dict(KG_RELATION_CATEGORY_LABELS),
-        "kg_relation_category_descriptions": dict(KG_RELATION_CATEGORY_DESCRIPTIONS),
-        "all_corpus": list(ALL_CORPUS),
-        "corpus_labels": dict(CORPUS_LABELS),
         "targets": TARGETS,
         "checklist_general": CHECKLIST_GENERAL,
-        "checklist_kg": CHECKLIST_KG,
     }

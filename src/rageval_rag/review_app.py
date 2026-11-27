@@ -34,103 +34,17 @@ from rageval_rag.schema import Chunk, QAItem
 from rageval_rag.webapi.labels import (
     ANSWERABILITY_PASS,
     CATEGORY_LABELS as _CATEGORY_LABELS,
-    CORPUS_LABELS as _CORPUS_LABELS,
     DIAG_LABELS as _DIAG_LABELS,
     EVIDENCE_LABELS as _EVIDENCE_LABEL,
     GROUNDING_PASS,
-    KG_EVAL_BUCKET_DESCRIPTIONS as _KG_EVAL_BUCKET_DESCRIPTIONS,
     OUTPUT_TYPE_LABELS as _OUTPUT_TYPE_LABEL,
-    checklist_for,
+    checklist,
 )
 from rageval_rag.webapi.service import (
     data_root_for_reviewed_dir,
-    kg_derived_fields,
     legacy_review_mirror_path,
     review_mirror_path,
 )
-
-
-def _kg_chips(qa: QAItem) -> dict[str, str]:
-    """KG 問いのチップ (区分・認定・未知性・LLM既知性)。
-
-    2026-11-13: クエリ型の札をそのまま出していたため、おとりが「否定・網羅」、
-    グラフに無い参照が「マルチホップ」と表示されていた。集計区分の表示名を出し、
-    型の札と違うときだけ借りている札を括弧で添える。認定は状態の欄で出す
-    (certified だけを見ると未適用が「認定」に見える)。判定は Web 版と同じ
-    kg_derived_fields に任せ、ここでは表示名を引くだけ。
-    """
-    from rageval_rag.tracks.kg_poc import (
-        CERTIFICATION_STATE_LABELS,
-        KG_EVAL_BUCKET_LABELS,
-        KG_NOVELTY_LABELS,
-        KG_QUERY_TYPE_LABELS,
-        LLM_KNOWLEDGE_LABELS,
-    )
-
-    d = kg_derived_fields(qa)
-    chips: dict[str, str] = {}
-    bucket = d["kg_eval_bucket"]
-    qt = qa.kg_query_type or ""
-    if bucket is None:
-        chips["区分"] = "(未指定)"
-    else:
-        chips["区分"] = KG_EVAL_BUCKET_LABELS.get(bucket, bucket)
-        if qt and bucket != qt:
-            chips["区分"] += f" (札: {KG_QUERY_TYPE_LABELS.get(qt, qt)})"
-    state = d["certification_state"]
-    chips["認定"] = CERTIFICATION_STATE_LABELS.get(state, state)
-    nov = qa.kg_novelty or ""
-    chips["未知性"] = KG_NOVELTY_LABELS.get(nov, nov or "(未指定)")
-    if qa.llm_knowledge:
-        k_label = LLM_KNOWLEDGE_LABELS.get(qa.llm_knowledge, qa.llm_knowledge)
-        chips["LLM既知性"] = f"{k_label} (RAG必須)" if qa.llm_knowledge == "unknown" else k_label
-    else:
-        chips["LLM既知性"] = "未付与"
-    return chips
-
-
-def _kg_definition_lines(qa: QAItem) -> list[str]:
-    """詳細欄に出す KG の定義文と認定・関係の種類・コーパス (markdown の行)。
-
-    区分の定義文を出す: おとり・グラフに無い参照は型の札を借りているので、型の
-    定義文ではなく系統の説明を出す (2026-11-13)。
-    """
-    from rageval_rag.tracks.kg_poc import (
-        CERTIFICATION_STATE_LABELS,
-        KG_EVAL_BUCKET_LABELS,
-        KG_NOVELTY_DESCRIPTIONS,
-        KG_RELATION_CATEGORY_LABELS,
-    )
-
-    d = kg_derived_fields(qa)
-    lines: list[str] = []
-    bucket = d["kg_eval_bucket"]
-    if bucket:
-        lines.append(
-            f"**区分「{KG_EVAL_BUCKET_LABELS.get(bucket, bucket)}」の定義**: "
-            f"{_KG_EVAL_BUCKET_DESCRIPTIONS.get(bucket, '')}"
-        )
-    if qa.kg_novelty:
-        lines.append(f"**未知性の定義**: {KG_NOVELTY_DESCRIPTIONS.get(qa.kg_novelty, '')}")
-    state = d["certification_state"]
-    cert = f"**認定**: {CERTIFICATION_STATE_LABELS.get(state, state)}"
-    if d["certification_reason"]:
-        cert += f" — {d['certification_reason']}"
-    elif state == "pending":
-        cert += " — 認定の関門をまだ掛けていない (理由が空)"
-    elif state == "not_applicable":
-        cert += " — 経路の記録 (kg_path) が無いので掛けられない"
-    lines.append(cert)
-    primary = d["primary_relation_category"]
-    rel = KG_RELATION_CATEGORY_LABELS.get(primary, primary) if primary else "札なし"
-    if d["relation_categories"]:
-        rel += " (経路の札: " + " / ".join(
-            KG_RELATION_CATEGORY_LABELS.get(c, c) for c in d["relation_categories"]
-        ) + ")"
-    lines.append(f"**関係の種類 (主札)**: {rel}")
-    corpus = d["corpus"]
-    lines.append(f"**コーパス**: {_CORPUS_LABELS.get(corpus, corpus) if corpus else '未設定'}")
-    return lines
 
 
 def _check_pass(value, threshold: float) -> str:
@@ -212,11 +126,6 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--chunks", dest="chunks_dir", default="data/chunks")
     parser.add_argument("--reviewer", default="unknown")
-    parser.add_argument(
-        "--track", default="all",
-        choices=["all", "general", "kg_poc"],
-        help="どのトラックの QA だけを表示するか (all=両方)",
-    )
     # Streamlit passes extra args; strip them.
     known, _ = parser.parse_known_args()
     return known
@@ -311,39 +220,16 @@ def _resolve_input(pattern: str) -> Path:
     return Path(matches[-1])
 
 
-def _load_items(path: Path, track_filter: str = "all") -> list[QAItem]:
-    """Load QAs from JSONL, optionally filtering by track.
-
-    track_filter:
-      - "all"     : all items
-      - "general" : items WITHOUT kg_query_type
-      - "kg_poc"  : items WITH kg_query_type
-    """
+def _load_items(path: Path) -> list[QAItem]:
+    """Load QAs from JSONL."""
     items: list[QAItem] = []
     with path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            qa = QAItem.model_validate_json(line)
-            is_kg = qa.kg_query_type is not None or qa.kg_novelty is not None
-            if track_filter == "general" and is_kg:
-                continue
-            if track_filter == "kg_poc" and not is_kg:
-                continue
-            items.append(qa)
+            items.append(QAItem.model_validate_json(line))
     return items
-
-
-def _filter_items_by_track(items: list[QAItem], track_filter: str) -> list[QAItem]:
-    """Return a view of ``items`` without copying the QA objects."""
-    if track_filter == "all":
-        return list(items)
-    want_kg = track_filter == "kg_poc"
-    return [
-        qa for qa in items
-        if (qa.kg_query_type is not None or qa.kg_novelty is not None) == want_kg
-    ]
 
 
 def _merge_reviewed_items(
@@ -351,9 +237,9 @@ def _merge_reviewed_items(
 ) -> list[QAItem]:
     """Overlay prior review results while keeping the source file's full shape.
 
-    Older versions could write only the currently visible track to the mirror.
+    Older versions could write only the currently visible subset to the mirror.
     Treating the mirror as the entire dataset would therefore hide the other
-    track forever.  The source file remains authoritative for membership/order;
+    rows forever.  The source file remains authoritative for membership/order;
     a matching reviewed item replaces only that source item.
     """
     reviewed_by_id = {qa.qa_id: qa for qa in reviewed_items}
@@ -392,7 +278,7 @@ def _save_review_item(
     """Patch one QA into a complete mirror of its source JSONL.
 
     The source file defines membership and order. Existing review results are
-    overlaid by qa_id, then ``qa`` is applied. This prevents track/category/file
+    overlaid by qa_id, then ``qa`` is applied. This prevents category/file
     filters from dropping rows and also repairs mirrors produced by older
     partial-view saves. Unparseable legacy lines are preserved verbatim.
 
@@ -505,16 +391,14 @@ def _checklist_groups(qa: QAItem) -> list[tuple[str, list[tuple[str, str, str]]]
     """Return [(group_name, [(key, label, description), ...]), ...].
 
     **減点式**: 問題があるときだけチェックを入れる。チェック0件 = 指摘なし =
-    そのまま採用できる。General track と KG-PoC track で観点を変える。
+    そのまま採用できる。
 
-    項目そのものは labels.CHECKLIST_* が正本。以前はここと Web 側に同じ表を
-    手書きしており、誤結合 (別文書の同番号の同一視) を指摘する f_join が Web に
-    しか無く、同じ QA でも見る画面で指摘できる観点が違っていた (監査 rank 37)。
+    項目そのものは labels.CHECKLIST_GENERAL が正本。以前はここと Web 側に同じ表を
+    手書きしており、同じ QA でも見る画面で指摘できる観点が違っていた (監査 rank 37)。
     """
-    is_kg = qa.kg_query_type is not None or qa.kg_novelty is not None
     return [
         (g["group"], [(it["key"], it["label"], it["desc"]) for it in g["items"]])
-        for g in checklist_for(is_kg=is_kg)
+        for g in checklist()
     ]
 
 
@@ -539,7 +423,6 @@ def render_review_panel(
     *,
     key_prefix: str = "rv",
     show_header: bool = True,
-    track_label: str = "",
     input_label: str = "",
     save_items: list[QAItem] | None = None,
     on_save: Callable[[QAItem], None] | None = None,
@@ -645,13 +528,8 @@ def main() -> None:
 
     st.set_page_config(page_title="rageval-rag review", layout="wide")
 
-    track_filter = getattr(args, "track", "all")
-    # When session was started with a different filter, reload.
-    if (
-        "qa_items_all" not in st.session_state
-        or st.session_state.get("track_filter") != track_filter
-    ):
-        source_items = _load_items(input_path, track_filter="all")
+    if "qa_items_all" not in st.session_state:
+        source_items = _load_items(input_path)
         # 新規約のミラーを優先し、無ければ旧平置きを土台にする (書き出しは新規約)
         prior = next(
             (p for p in (out_path, legacy_path)
@@ -659,33 +537,22 @@ def main() -> None:
             None,
         )
         if prior is not None:
-            reviewed_items = _load_items(prior, track_filter="all")
+            reviewed_items = _load_items(prior)
             source_items = _merge_reviewed_items(source_items, reviewed_items)
         st.session_state.qa_items_all = source_items
         st.session_state.rv_idx = 0
-        st.session_state.track_filter = track_filter
 
     all_items: list[QAItem] = st.session_state.qa_items_all
-    items = _filter_items_by_track(all_items, track_filter)
-    track_label_text = {
-        "all":     "[全track]",
-        "general": "[general (25観点)]",
-        "kg_poc":  "[KG-PoC (3軸)]",
-    }.get(track_filter, "")
     input_label_text = f"src <b>{input_path.name}</b> → out <b>{out_path}</b>"
 
-    st.markdown(
-        f"#### RAG評価レビュー <span style='font-size:11px;color:#6B6F76;'>{track_label_text}</span>",
-        unsafe_allow_html=True,
-    )
+    st.markdown("#### RAG評価レビュー")
     render_review_panel(
-        items=items,
+        items=all_items,
         out_path=out_path,
         chunks_dir=args.chunks_dir,
         reviewer=args.reviewer,
         key_prefix="rv",
         show_header=True,
-        track_label=track_label_text,
         input_label=input_label_text,
         save_items=all_items,
     )
@@ -716,14 +583,13 @@ def _render_review_body(
     idx_key = f"{key_prefix}_idx"
 
     # 現在の判定バッジ + ID。主役は質問と回答なので識別情報は1行に抑える
-    is_kg = qa.kg_query_type is not None or qa.kg_novelty is not None
     badge = {
         "pending":  "⚪ 未判定",
         "accepted": "🟢 採用",
         "edited":   "🟡 修正済",
         "rejected": "🔴 却下",
     }.get(qa.review_status, qa.review_status)
-    st.markdown(f"**{badge}**　`{qa.qa_id}`　`track={'kg_poc' if is_kg else 'general'}`")
+    st.markdown(f"**{badge}**　`{qa.qa_id}`")
 
     edit_mode = st.session_state.get(f"{key_prefix}_edit_mode_{idx}", False)
     anchor_chunks = _resolve_anchor_chunks(qa, chunks_dir)
@@ -764,11 +630,8 @@ def _render_review_body(
         new_a = qa.answer
 
     chips: dict[str, str] = {}
-    if is_kg:
-        chips.update(_kg_chips(qa))
-    else:
-        chips["分類"] = ", ".join(_CATEGORY_LABELS.get(c, c) for c in qa.category) or "(なし)"
-        chips["観点"] = ", ".join(ASPECT_LABELS.get(a, a) for a in qa.aspect) or "(なし)"
+    chips["分類"] = ", ".join(_CATEGORY_LABELS.get(c, c) for c in qa.category) or "(なし)"
+    chips["観点"] = ", ".join(ASPECT_LABELS.get(a, a) for a in qa.aspect) or "(なし)"
     chips["検索"] = qa.retrieval_level
     chips["回答"] = qa.answer_level
     st.caption("　".join(f"`{k}: {v}`" for k, v in chips.items()))
@@ -894,12 +757,8 @@ def _render_review_body(
         if qa.difficulty_rationale:
             st.markdown("**難易度根拠**")
             st.write(qa.difficulty_rationale)
-        if is_kg:
-            for line in _kg_definition_lines(qa):
-                st.markdown(line)
-        else:
-            for a in qa.aspect:
-                st.markdown(f"**観点「{ASPECT_LABELS.get(a, a)}」の定義**: {ASPECT_DESCRIPTIONS.get(a, '(定義なし)')}")
+        for a in qa.aspect:
+            st.markdown(f"**観点「{ASPECT_LABELS.get(a, a)}」の定義**: {ASPECT_DESCRIPTIONS.get(a, '(定義なし)')}")
         diag = _summarize_diagnostic_tags(qa)
         if diag:
             st.markdown("**診断タグ**")

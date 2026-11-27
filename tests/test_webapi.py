@@ -33,16 +33,14 @@ CHUNK_TEXT = "定格電圧は DC 24V ±10% とする。周囲温度は 0〜40℃
 RATIONALE_TEXT = "定格電圧は DC 24V ±10% とする。"
 
 
-def _make_qa(qa_id: str, *, kg: bool = False) -> QAItem:
+def _make_qa(qa_id: str) -> QAItem:
     return QAItem(
         qa_id=qa_id,
         question=f"{qa_id} の質問?",
         answer=f"{qa_id} の回答",
         rationale=[Rationale(doc_id="sample", page=None, text=RATIONALE_TEXT)],
-        category=[] if kg else ["Reasoning"],
-        aspect=[] if kg else ["quantitative_calc"],
-        kg_query_type="multi_hop" if kg else None,
-        kg_novelty="unknown_relation" if kg else None,
+        category=["Reasoning"],
+        aspect=["quantitative_calc"],
         reasoning_complexity=ReasoningComplexity(quantitative=True),
         retrieval_difficulty=RetrievalDifficulty(),
         source_structure=SourceStructure(),
@@ -61,7 +59,7 @@ def data_root(tmp_path: Path) -> Path:
     raw.mkdir(parents=True)
     with (raw / "batch_test.jsonl").open("w", encoding="utf-8") as f:
         f.write(_make_qa("qa_general").model_dump_json() + "\n")
-        f.write(_make_qa("qa_kg", kg=True).model_dump_json() + "\n")
+        f.write(_make_qa("qa_second").model_dump_json() + "\n")
         # 旧スキーマ行 (パース不能) — 保存時にも消えてはいけない
         f.write(json.dumps({"qa_id": "qa_legacy", "old_schema": True}, ensure_ascii=False) + "\n")
     chunks = root / "chunks"
@@ -86,34 +84,32 @@ def test_resolve_paths_rejects_outside(data_root: Path):
         resolve_paths(data_root, "../secrets")
 
 
-def test_load_items_track_filter(data_root: Path):
-    all_items = load_items(data_root, "raw", "all")
-    assert {it["qa_id"] for it in all_items["items"]} == {"qa_general", "qa_kg"}
-    assert all_items["skipped"] == {"batch_test.jsonl": 1}
-
-    general = load_items(data_root, "raw", "general")
-    assert [it["qa_id"] for it in general["items"]] == ["qa_general"]
-
-    kg = load_items(data_root, "raw", "kg_poc")
-    assert [it["qa_id"] for it in kg["items"]] == ["qa_kg"]
+def test_load_items_reads_every_row_and_counts_skipped(data_root: Path):
+    res = load_items(data_root, "raw")
+    assert [it["qa_id"] for it in res["items"]] == ["qa_general", "qa_second"]
+    assert res["skipped"] == {"batch_test.jsonl": 1}
+    # 1件分は model_dump + 元ファイル名だけ (派生欄を足さない)
+    item = res["items"][0]
+    assert item["_source"] == "batch_test.jsonl"
+    assert set(item) == set(QAItem.model_fields) | {"_source"}
 
 
 def test_load_items_counts_duplicate_qa_ids(data_root: Path):
-    """同一バッチの派生ファイル (.enriched 等) を丸ごと読むと同じ qa_id が重複する。
+    """同一バッチの派生ファイル (.rag_verified 等) を丸ごと読むと同じ qa_id が重複する。
     UI が注意を出せるよう duplicate_qa_ids で個数が返ること。"""
     # 重複なしのディレクトリでは 0
-    assert load_items(data_root, "raw", "all")["duplicate_qa_ids"] == 0
+    assert load_items(data_root, "raw")["duplicate_qa_ids"] == 0
 
     variants = data_root / "raw_variants"
     variants.mkdir()
-    for name in ("batch_x.jsonl", "batch_x.enriched.jsonl"):
+    for name in ("batch_x.jsonl", "batch_x.rag_verified.jsonl"):
         with (variants / name).open("w", encoding="utf-8") as f:
             f.write(_make_qa("qa_dup1").model_dump_json() + "\n")
             f.write(_make_qa("qa_dup2").model_dump_json() + "\n")
     with (variants / "batch_y.jsonl").open("w", encoding="utf-8") as f:
         f.write(_make_qa("qa_unique").model_dump_json() + "\n")
 
-    res = load_items(data_root, "raw_variants", "all")
+    res = load_items(data_root, "raw_variants")
     assert len(res["items"]) == 5
     assert res["duplicate_qa_ids"] == 2  # qa_dup1 と qa_dup2 (qa_unique は数えない)
 
@@ -130,7 +126,7 @@ def test_save_review_writes_mirror_and_keeps_other_lines(data_root: Path):
     mirror = data_root / "reviewed" / "raw" / "batch_test.jsonl"
     assert mirror.exists()
     lines = mirror.read_text(encoding="utf-8").strip().splitlines()
-    # 3行とも残る (旧スキーマ行も、track の異なる QA も落ちない)
+    # 3行とも残る (旧スキーマ行も、保存対象でない QA も落ちない)
     assert len(lines) == 3
     assert json.loads(lines[2])["qa_id"] == "qa_legacy"
 
@@ -139,21 +135,21 @@ def test_save_review_writes_mirror_and_keeps_other_lines(data_root: Path):
     assert json.loads(src_lines[0])["review_status"] == "pending"
 
     # ミラーがある状態で読み直すと accepted が見える
-    reloaded = load_items(data_root, "raw", "all")
+    reloaded = load_items(data_root, "raw")
     assert reloaded["reviewed_override"] == ["batch_test.jsonl"]
     status = {it["qa_id"]: it["review_status"] for it in reloaded["items"]}
     assert status["qa_general"] == "accepted"
 
     # 2回目の保存 (edited + 本文書き換え) はミラーを土台にする
     save_review(
-        data_root, "raw", "batch_test.jsonl", "qa_kg",
+        data_root, "raw", "batch_test.jsonl", "qa_second",
         status="edited", reviewer="tester",
         question="書き直した質問?", answer="書き直した回答",
     )
-    again = load_items(data_root, "raw", "all")
+    again = load_items(data_root, "raw")
     by_id = {it["qa_id"]: it for it in again["items"]}
     assert by_id["qa_general"]["review_status"] == "accepted"  # 1回目の結果が残る
-    assert by_id["qa_kg"]["question"] == "書き直した質問?"
+    assert by_id["qa_second"]["question"] == "書き直した質問?"
 
 
 def test_save_review_unknown_qa_id(data_root: Path):
@@ -222,11 +218,16 @@ def test_api_round_trip(data_root: Path):
     assert any(d["name"] == "raw" for d in body["sources"]["datasets"])
     assert "aspect_labels" in body["labels"]
 
-    items = client.get("/api/items", params={"path": "raw", "track": "all"})
+    items = client.get("/api/items", params={"path": "raw"})
     assert items.status_code == 200
     assert len(items.json()["items"]) == 2
+    # ビルド済みの webui/dist (分割前の版) は track を付けて呼ぶ。値に関係なく全件を返す
+    for track in ("all", "general", "未知の値"):
+        legacy = client.get("/api/items", params={"path": "raw", "track": track})
+        assert legacy.status_code == 200
+        assert len(legacy.json()["items"]) == 2
 
-    bad = client.get("/api/items", params={"path": "no_such_dir", "track": "all"})
+    bad = client.get("/api/items", params={"path": "no_such_dir"})
     assert bad.status_code == 400
 
     review = client.post("/api/review", json={
@@ -247,171 +248,6 @@ def test_api_round_trip(data_root: Path):
     assert ev.json()["all_match"] is True
 
 
-# ---------------- KG-PoC の派生欄 (設計書3章・4-2・5章, 2026-11-13) ----------------
-
-def _make_kg_path_qa(
-    qa_id: str,
-    *,
-    query_type: str = "multi_hop",
-    source: str = "kg_covered",
-    predicates: tuple[tuple[str, str], ...] = (("REQUIRES", "免許"), ("HAS_STEP", "学科試験")),
-    certified: bool = True,
-    reason: str = "",
-    corpus: str | None = None,
-) -> QAItem:
-    """kg_path 付きの QA。reason="" は認定ゲート未適用 (certified の既定 True のまま)。"""
-    from rageval_rag.schema import KGPathEdgeProvenance, KGPathProvenance
-
-    qa = _make_qa(qa_id, kg=True)
-    qa.kg_query_type = query_type  # type: ignore[assignment]
-    qa.corpus = corpus  # type: ignore[assignment]
-    qa.kg_path = KGPathProvenance(
-        snapshot_id="snap", path_text="A -> B -> C",
-        edges=[
-            KGPathEdgeProvenance(
-                subject=f"S{i}", predicate=p, object=o,
-                source_chunk_id=f"sample__c{i}", verification_reason="ok",
-            )
-            for i, (p, o) in enumerate(predicates)
-        ],
-        verifier_model="judge", verified_at=datetime.now(),
-        source=source,  # type: ignore[arg-type]
-        certified=certified, certification_reason=reason,
-    )
-    return qa
-
-
-@pytest.fixture()
-def kg_data_root(tmp_path: Path) -> Path:
-    root = tmp_path / "data"
-    d = root / "kg"
-    d.mkdir(parents=True)
-    rows = [
-        _make_kg_path_qa("qa_cert", certified=True,
-                         reason="終端の文書片が上位10件に入らず、素の検索付き生成も正答していない",
-                         corpus="plant"),
-        _make_kg_path_qa("qa_uncert", query_type="aggregation",
-                         predicates=(("CAUSES", "x"), ("REQUIRES", "y")),
-                         certified=False, reason="要素の文書片の上位10件被覆率 100%"),
-        _make_kg_path_qa("qa_pending"),  # 認定ゲート未適用 (certified=True の既定だが理由が空)
-        _make_kg_path_qa("qa_decoy", query_type="negation_exhaustive", source="kg_decoy",
-                         predicates=(("SIMILAR_BUT_UNRELATED", "z"), ("NO_RELATION", "w")),
-                         certified=True, reason="おとりは常に認定 (棄権が正解)"),
-        _make_kg_path_qa("qa_missing", query_type="multi_hop", source="kg_missing",
-                         predicates=(("REFERENCES", "第5条"), ("DEFINED_BY", "第5条の規定内容")),
-                         certified=True, reason="グラフに無い参照は常に認定"),
-    ]
-    no_path = _make_qa("qa_nopath", kg=True)  # 手書き: kg_path 無し
-    no_path.kg_relation_category = "identity"  # type: ignore[assignment]
-    no_path.corpus = "synthetic"  # type: ignore[assignment]
-    rows.append(no_path)
-    rows.append(_make_qa("qa_general"))
-    with (d / "batch_kg.jsonl").open("w", encoding="utf-8") as f:
-        for qa in rows:
-            f.write(qa.model_dump_json() + "\n")
-    return root
-
-
-def test_load_items_adds_kg_derived_fields(kg_data_root: Path):
-    """派生欄は Python 側の関数で決まり、画面はそれを読むだけ。"""
-    res = load_items(kg_data_root, "kg", "all")
-    by_id = {it["qa_id"]: it for it in res["items"]}
-
-    cert = by_id["qa_cert"]
-    assert cert["kg_eval_bucket"] == "multi_hop"
-    assert cert["certification_state"] == "certified"
-    assert cert["certification_reason"].startswith("終端の文書片")
-    # REQUIRES=attribute, HAS_STEP=composition。主札は特定的な composition
-    assert cert["relation_categories"] == ["attribute", "composition"]
-    assert cert["primary_relation_category"] == "composition"
-    assert cert["corpus"] == "plant"
-    # 生の kg_path も従来どおり届く
-    assert cert["kg_path"]["certified"] is True
-
-    uncert = by_id["qa_uncert"]
-    assert uncert["kg_eval_bucket"] == "aggregation"
-    assert uncert["certification_state"] == "uncertified"
-    assert "100%" in uncert["certification_reason"]
-    assert uncert["primary_relation_category"] == "causal"
-
-    # 未適用: certified は既定 True だが「認定」と出さない
-    pending = by_id["qa_pending"]
-    assert pending["kg_path"]["certified"] is True
-    assert pending["certification_state"] == "pending"
-    assert pending["certification_reason"] == ""
-
-    # おとりは否定・網羅を名乗るが、集計区分は系統で数える。述語は札なしだけ
-    decoy = by_id["qa_decoy"]
-    assert decoy["kg_query_type"] == "negation_exhaustive"  # 札は据え置き
-    assert decoy["kg_eval_bucket"] == "kg_decoy"
-    assert decoy["certification_state"] == "certified"
-    assert decoy["relation_categories"] == []
-    assert decoy["primary_relation_category"] is None
-
-    # kg_missing は multi_hop を名乗るが multi_hop に混ざらない。REFERENCES は札なし
-    missing = by_id["qa_missing"]
-    assert missing["kg_eval_bucket"] == "kg_missing"
-    assert missing["relation_categories"] == ["attribute"]
-
-    # kg_path 無し: 対象外。区分は型で数え、明示の札があればそれが主札
-    nopath = by_id["qa_nopath"]
-    assert nopath["kg_eval_bucket"] == "multi_hop"
-    assert nopath["certification_state"] == "not_applicable"
-    assert nopath["certification_reason"] == ""
-    assert nopath["relation_categories"] == []
-    assert nopath["primary_relation_category"] == "identity"
-    assert nopath["corpus"] == "synthetic"
-
-    # 一般系統: 区分なし・対象外
-    general = by_id["qa_general"]
-    assert general["kg_eval_bucket"] is None
-    assert general["certification_state"] == "not_applicable"
-    assert general["primary_relation_category"] is None
-    assert general["corpus"] is None
-
-    # 区分と状態の値は配信ラベルの鍵に必ず載る (画面が英語の値を出さない)
-    from rageval_rag.webapi.labels import build_labels
-    lab = build_labels()
-    for it in res["items"]:
-        if it["kg_eval_bucket"] is not None:
-            assert it["kg_eval_bucket"] in lab["kg_eval_bucket_labels"]
-        assert it["certification_state"] in lab["certification_state_labels"]
-        for c in it["relation_categories"]:
-            assert c in lab["kg_relation_category_labels"]
-
-
-def test_save_review_returns_kg_derived_fields(kg_data_root: Path):
-    """保存の返り値で画面は行を差し替えるので、派生欄が落ちないこと。"""
-    updated = save_review(kg_data_root, "kg", "batch_kg.jsonl", "qa_decoy",
-                          status="accepted", reviewer="tester")
-    assert updated["review_status"] == "accepted"
-    assert updated["_source"] == "batch_kg.jsonl"
-    assert updated["kg_eval_bucket"] == "kg_decoy"
-    assert updated["certification_state"] == "certified"
-    # 派生欄はファイルへは書かない (正本は kg_path と kg_query_type)
-    mirror = kg_data_root / "reviewed" / "kg" / "batch_kg.jsonl"
-    for line in mirror.read_text(encoding="utf-8").splitlines():
-        obj = json.loads(line)
-        assert "kg_eval_bucket" not in obj
-        assert "certification_state" not in obj
-
-
-def test_api_items_carry_kg_derived_fields(kg_data_root: Path):
-    from fastapi.testclient import TestClient
-    from rageval_rag.webapi.app import app
-
-    app.state.data_root = kg_data_root
-    client = TestClient(app)
-    body = client.get("/api/items", params={"path": "kg", "track": "kg_poc"}).json()
-    by_id = {it["qa_id"]: it for it in body["items"]}
-    assert "qa_general" not in by_id
-    assert by_id["qa_uncert"]["certification_state"] == "uncertified"
-    assert by_id["qa_missing"]["kg_eval_bucket"] == "kg_missing"
-    meta = client.get("/api/meta").json()["labels"]
-    assert meta["certification_state_labels"]["uncertified"] == "不認定"
-    assert meta["kg_eval_bucket_labels"]["kg_decoy"] == "おとり (棄権が正解)"
-
-
 # ---------------- v3: 同名ファイル・引用照合・パス境界 ----------------
 
 def test_review_mirrors_do_not_collide_across_datasets(data_root: Path):
@@ -429,12 +265,12 @@ def test_review_mirrors_do_not_collide_across_datasets(data_root: Path):
                 status="accepted", reviewer="t")
 
     # raw_b は raw_a のレビュー結果に汚染されない
-    b = load_items(data_root, "raw_b", "all")
+    b = load_items(data_root, "raw_b")
     assert [it["qa_id"] for it in b["items"]] == ["qa_b"]
     assert b["items"][0]["review_status"] == "pending"
     assert b["reviewed_override"] == []
 
-    a = load_items(data_root, "raw_a", "all")
+    a = load_items(data_root, "raw_a")
     assert a["items"][0]["review_status"] == "accepted"
 
 
@@ -511,11 +347,11 @@ def test_save_review_continues_from_legacy_flat_mirror(data_root: Path):
     legacy.parent.mkdir(parents=True)
     legacy.write_text(
         accepted.model_dump_json() + "\n"
-        + _make_qa("qa_kg", kg=True).model_dump_json() + "\n",
+        + _make_qa("qa_second").model_dump_json() + "\n",
         encoding="utf-8",
     )
 
-    save_review(data_root, "raw", "batch_test.jsonl", "qa_kg",
+    save_review(data_root, "raw", "batch_test.jsonl", "qa_second",
                 status="rejected", reviewer="tester")
 
     nested = data_root / "reviewed" / "raw" / "batch_test.jsonl"
@@ -524,13 +360,13 @@ def test_save_review_continues_from_legacy_flat_mirror(data_root: Path):
         json.loads(ln)["qa_id"]: json.loads(ln)["review_status"]
         for ln in nested.read_text(encoding="utf-8").splitlines()
     }
-    assert status == {"qa_general": "accepted", "qa_kg": "rejected"}
+    assert status == {"qa_general": "accepted", "qa_second": "rejected"}
 
     # 読み直しでも入れ子が優先される
-    reloaded = load_items(data_root, "raw", "all")
+    reloaded = load_items(data_root, "raw")
     by_id = {it["qa_id"]: it for it in reloaded["items"]}
     assert by_id["qa_general"]["review_status"] == "accepted"
-    assert by_id["qa_kg"]["review_status"] == "rejected"
+    assert by_id["qa_second"]["review_status"] == "rejected"
 
 
 def test_list_sources_shows_nested_reviewed_datasets(data_root: Path):
@@ -589,34 +425,16 @@ def test_diag_labels_cover_every_schema_flag():
         assert all(v != k for k, v in labels.DIAG_LABELS[axis].items())
 
 
-def test_kg_derived_labels_follow_kg_poc():
-    """集計区分・認定の状態・関係の種類・コーパスの並びと表示名が正本から来ること (2026-11-13)。"""
-    from typing import get_args
-
-    from rageval_rag.tracks import kg_poc
+def test_labels_keep_the_checklist_key_read_by_the_built_ui():
+    """減点表は1種類。鍵名 checklist_general はビルド済みの webui/dist が読むので残す。"""
     from rageval_rag.webapi import labels
 
     lab = labels.build_labels()
-    # 集計区分 = 型の一覧 + 系統 (kg_missing / kg_decoy)。行列の行はこの並びで引く
-    assert lab["all_kg_eval_buckets"] == list(kg_poc.ALL_KG_EVAL_BUCKETS)
-    assert lab["all_kg_eval_buckets"][-2:] == ["kg_missing", "kg_decoy"]
-    assert set(lab["kg_eval_bucket_labels"]) == set(lab["all_kg_eval_buckets"])
-    assert set(lab["kg_eval_bucket_descriptions"]) == set(lab["all_kg_eval_buckets"])
-    # 定義文の書き忘れ (空文字) を許さない。系統の行は型の定義文を借りない
-    assert all(lab["kg_eval_bucket_descriptions"].values())
-    for b in kg_poc.KG_EVAL_SOURCE_BUCKETS:
-        assert lab["kg_eval_bucket_descriptions"][b] not in kg_poc.KG_QUERY_TYPE_DESCRIPTIONS.values()
-    # 認定の状態は4つ (未適用を認定に見せない)
-    assert lab["all_certification_states"] == list(kg_poc.CERTIFICATION_STATES)
-    assert set(lab["certification_state_labels"]) == set(kg_poc.CERTIFICATION_STATES)
-    assert lab["certification_state_labels"]["pending"] == "未適用"
-    # 関係の種類は6種
-    assert lab["all_kg_relation_categories"] == list(get_args(kg_poc.KGRelationCategory))
-    assert set(lab["kg_relation_category_labels"]) == set(lab["all_kg_relation_categories"])
-    assert set(lab["kg_relation_category_descriptions"]) == set(lab["all_kg_relation_categories"])
-    # コーパスは schema の注釈から導く
-    assert lab["all_corpus"] == ["plant", "synthetic"]
-    assert set(lab["corpus_labels"]) == set(lab["all_corpus"])
+    assert lab["checklist_general"] == labels.CHECKLIST_GENERAL
+    assert labels.checklist() is labels.CHECKLIST_GENERAL
+    assert {it["key"] for g in lab["checklist_general"] for it in g["items"]} == {
+        "f_inf", "f_mis", "f_irr", "f_asp", "f_amb", "f_ans", "f_leak", "f_diff",
+    }
 
 
 def test_targets_follow_the_filter_defaults():

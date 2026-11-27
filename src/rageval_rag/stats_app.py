@@ -57,20 +57,10 @@ from rageval_rag.webapi.labels import (
     LEAKAGE_LABELS,
     RAG_ANSWER_MATCH_LABELS,
 )
-from rageval_rag.webapi.labels import CORPUS_LABELS
 from rageval_rag.webapi.service import (
     REVIEWED_DIR_NAME,
-    kg_derived_fields,
     legacy_review_mirror_path,
     review_mirror_path,
-)
-from rageval_rag.tracks.kg_poc import (
-    ALL_KG_EVAL_BUCKETS,
-    ALL_KG_RELATION_CATEGORIES,
-    CERTIFICATION_STATE_LABELS,
-    CERTIFICATION_STATES,
-    KG_EVAL_BUCKET_LABELS,
-    KG_RELATION_CATEGORY_LABELS,
 )
 
 # ---------------- Plan targets ----------------
@@ -123,8 +113,6 @@ RAG_RETRIEVAL_HIT_COLORS = {
 }
 # 色表に無い値の既定。値が増えたときに描画で落ちる/行が消えるのを避ける。
 FALLBACK_COLOR = "#94a3b8"
-# 関係の種類が札なしの問いを分布で数えるときの値 (表示は「札なし」)
-NO_RELATION_CATEGORY = "__none__"
 
 # ---------------- Display labels (内部値=英語、表示=日本語) ----------------
 
@@ -142,11 +130,6 @@ RAG_RETRIEVAL_HIT_LABELS = {
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--in", dest="input", default="data/raw")
-    parser.add_argument(
-        "--track", default="general",
-        choices=["all", "general", "kg_poc"],
-        help="どの track の QA を表示するか",
-    )
     parser.add_argument(
         "--data-root", dest="data_root", default=None,
         help="データ置き場 (dataset/chunks/reviewed をこの下から探す)。"
@@ -219,25 +202,20 @@ def _file_stamps(paths: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
 
 
 def _load_items(
-    paths: tuple[str, ...], track_filter: str = "all",
+    paths: tuple[str, ...],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Load QAs. Returns (items, skipped_per_file).
 
-    track_filter:
-      - "all"     : 全件
-      - "general" : KG-PoC (kg_query_type付き) を除外
-      - "kg_poc"  : KG-PoC のみ
-
-    2026-11-14: cache の鍵にファイルの更新時刻と大きさを入れた。以前は paths と
-    track_filter だけが鍵で、KG タブの案内どおり `rageval-rag certify` で書き換えても
-    再実行では古い件数 (未適用のまま) が出続け、要求ごとに読み直す Web 版とずれた。
+    2026-11-14: cache の鍵にファイルの更新時刻と大きさを入れた。以前は paths だけが
+    鍵で、rag-verify などでファイルを書き換えても再実行では古い内容が出続け、
+    要求ごとに読み直す Web 版とずれた。
     """
-    return _load_items_cached(paths, track_filter, _file_stamps(paths))
+    return _load_items_cached(paths, _file_stamps(paths))
 
 
 @st.cache_data(show_spinner=False)
 def _load_items_cached(
-    paths: tuple[str, ...], track_filter: str,
+    paths: tuple[str, ...],
     stamps: tuple[tuple[int, int], ...],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """_load_items の本体。stamps は鍵にだけ使う (中身は読まない)。
@@ -257,14 +235,7 @@ def _load_items_cached(
                     continue
                 try:
                     qa = QAItem.model_validate_json(line)
-                    is_kg = qa.kg_query_type is not None or qa.kg_novelty is not None
-                    if track_filter == "general" and is_kg:
-                        continue
-                    if track_filter == "kg_poc" and not is_kg:
-                        continue
                     row = qa.model_dump(mode="json")
-                    # 集計区分・認定の状態・関係の種類は Web 版と同じ関数で出す (2026-11-13)
-                    row.update(kg_derived_fields(qa))
                     row["__source"] = path.name
                     row["__source_path"] = str(path.resolve())
                     items.append(row)
@@ -273,12 +244,13 @@ def _load_items_cached(
     return items, skipped
 
 
-def _is_kg_candidate(item: dict, answerability_pass: float = ANSWERABILITY_PASS) -> bool:
-    """KG候補 = 判定LLMが答えあり (または未判定) と認めた問いのうち、vector RAG が落としたもの。
+def _is_rag_unsolved(item: dict, answerability_pass: float = ANSWERABILITY_PASS) -> bool:
+    """RAG で解けない問い = 判定LLMが答えあり (または未判定) と認めた問いのうち、
+    vector RAG が落としたもの。
 
-    Web 版 types.ts の isKgCandidate と同じ条件にする。2026-11-13 まで、この画面は
+    Web 版 (webui/src/types.ts) の判定と同じ条件にする。2026-11-13 まで、この画面は
     judge_ok を見ずに数えており、判定の失敗・回答生成の障害による no_match が
-    KG候補に混ざって、同じデータで Web 版より件数が多く出ていた。judge_ok=False は
+    混ざって、同じデータで Web 版より件数が多く出ていた。judge_ok=False は
     「照合できなかった」であって「vector RAG が解けなかった」ではない。
     """
     rv = item.get("rag_verification") or None
@@ -288,19 +260,6 @@ def _is_kg_candidate(item: dict, answerability_pass: float = ANSWERABILITY_PASS)
         return False
     score = (item.get("filter_scores") or {}).get("answerability")
     return score is None or score >= answerability_pass
-
-
-def _is_kg_row(r) -> bool:
-    """データフレームの1行が KG-PoC の問いか (欠けが NaN でも None でも偽になる形で見る)。"""
-    return isinstance(r.get("kg_query_type"), str) or isinstance(r.get("kg_novelty"), str)
-
-
-def _cert_text(r) -> str:
-    """認定の状態の表示名。KG でない行は「—」(対象外と出すと一般系統が紛れる)。"""
-    if not _is_kg_row(r):
-        return "—"
-    s = r.get("certification_state")
-    return CERTIFICATION_STATE_LABELS.get(s, s) if isinstance(s, str) else "—"
 
 
 def _to_dataframe(items: list[dict]) -> pd.DataFrame:
@@ -334,15 +293,6 @@ def _to_dataframe(items: list[dict]) -> pd.DataFrame:
             "question": it.get("question"),
             "answer": it.get("answer"),
             "business_scenario": it.get("business_scenario"),
-            "kg_query_type": it.get("kg_query_type"),
-            "kg_novelty": it.get("kg_novelty"),
-            # 派生欄 (_load_items が kg_derived_fields で載せる)。判定はここで組み直さない
-            "kg_eval_bucket": it.get("kg_eval_bucket"),
-            "certification_state": it.get("certification_state"),
-            "certification_reason": it.get("certification_reason") or "",
-            "primary_relation_category": it.get("primary_relation_category"),
-            "corpus": it.get("corpus"),
-            "llm_knowledge": it.get("llm_knowledge"),
             "category": ", ".join(it.get("category") or []),
             "category_primary": (it.get("category") or ["unknown"])[0],
             "aspect_list": it.get("aspect") or [],
@@ -368,7 +318,7 @@ def _to_dataframe(items: list[dict]) -> pd.DataFrame:
             "rag_top_k": rag_top_k,
             "rag_model": rag_model,
             "rag_answer": rag_answer,
-            "kg_candidate": _is_kg_candidate(it),
+            "rag_unsolved": _is_rag_unsolved(it),
         })
     return pd.DataFrame(rows)
 
@@ -738,8 +688,6 @@ def _render_list_tab(df: pd.DataFrame) -> None:
         "カラムヘッダクリックでソート。レビュー状況はサイドバーで絞り込み・"
         "上部 KPI で件数確認。詳細は『個別表示』タブへ。"
     )
-    is_kg_df = df["kg_query_type"].notna().any() if "kg_query_type" in df.columns else False
-
     def _diff(r) -> str:
         return f"{r['retrieval_level'] or '?'} / {r['answer_level'] or '?'}"
 
@@ -752,39 +700,20 @@ def _render_list_tab(df: pd.DataFrame) -> None:
         leak = r.get("leakage") or ""
         return f"{a_s}/{g_s}" + (" ⚠リーク" if leak == "fail" else "")
 
-    def _tag(r) -> str:
-        # KG の札は集計区分の表示名で出す (おとりを「否定・網羅」と見せない, 2026-11-13)
-        bucket = r.get("kg_eval_bucket")
-        if is_kg_df and isinstance(bucket, str):
-            return KG_EVAL_BUCKET_LABELS.get(bucket, bucket)
-        return r.get("category_primary") or ""
-
     rows = []
     for _, r in df.iterrows():
-        row = {
+        rows.append({
             "質問": r.get("question") or "",
-            "タグ": _tag(r),
+            "タグ": r.get("category_primary") or "",
             "難易度 (検索/回答)": _diff(r),
             "判定スコア (ans/grd)": _score(r),
-        }
-        if is_kg_df:
-            row["認定"] = _cert_text(r)
-            row["認定の理由"] = r.get("certification_reason") or ""
-        rows.append(row)
+        })
     list_df = pd.DataFrame(rows)
     st.dataframe(
         list_df, width="stretch", hide_index=True, height=520,
         column_config={
             "質問": st.column_config.TextColumn(width="large"),
-            "タグ": st.column_config.TextColumn(
-                width="small",
-                help="general track: カテゴリ / KG-PoC track: 集計区分 (おとり・グラフに無い参照は系統で出す)",
-            ),
-            "認定": st.column_config.TextColumn(
-                width="small",
-                help="認定の関門の結果。対象外 = 経路の記録が無い / 未適用 = まだ掛けていない",
-            ),
-            "認定の理由": st.column_config.TextColumn(width="medium"),
+            "タグ": st.column_config.TextColumn(width="small", help="カテゴリ"),
             "難易度 (検索/回答)": st.column_config.TextColumn(width="small"),
             "判定スコア (ans/grd)": st.column_config.TextColumn(
                 width="small",
@@ -801,30 +730,12 @@ def _render_detail_tab(df: pd.DataFrame, items: list[dict]) -> None:
     ids = df["qa_id"].tolist()
     sel = st.selectbox("qa_id", ids, label_visibility="collapsed")
     row = df[df["qa_id"] == sel].iloc[0]
-    is_kg = bool(row.get("kg_query_type"))
 
     # トップに識別子と分類タグを caption で一行
     diff_color = {"Easy": "green", "Medium": "orange", "Hard": "red"}
     parts: list[str] = [f"`{sel}`"]
-    if is_kg:
-        parts.append(f"track=`kg_poc` クエリ型=**{row['kg_query_type']}** 未知性=**{row['kg_novelty']}**")
-        bucket = row.get("kg_eval_bucket")
-        if isinstance(bucket, str):
-            parts.append(f"区分=**{KG_EVAL_BUCKET_LABELS.get(bucket, bucket)}**")
-        parts.append(f"認定=**{_cert_text(row)}**")
-        rel = row.get("primary_relation_category")
-        parts.append(
-            f"関係の種類=**{KG_RELATION_CATEGORY_LABELS.get(rel, rel) if isinstance(rel, str) else '札なし'}**"
-        )
-        corpus = row.get("corpus")
-        parts.append(
-            f"コーパス=**{CORPUS_LABELS.get(corpus, corpus) if isinstance(corpus, str) else '未設定'}**"
-        )
-        if row.get("llm_knowledge"):
-            parts.append(f"LLM既知性=**{row['llm_knowledge']}**")
-    else:
-        aspects_str = ", ".join(row["aspect_list"]) if isinstance(row["aspect_list"], list) else ""
-        parts.append(f"カテゴリ=**{row.get('category_primary', '?')}** 観点=**{aspects_str}**")
+    aspects_str = ", ".join(row["aspect_list"]) if isinstance(row["aspect_list"], list) else ""
+    parts.append(f"カテゴリ=**{row.get('category_primary', '?')}** 観点=**{aspects_str}**")
     parts.append(f"検索=:{diff_color.get(row['retrieval_level'], 'gray')}[{row['retrieval_level']}]")
     parts.append(f"回答=:{diff_color.get(row['answer_level'], 'gray')}[{row['answer_level']}]")
     st.caption(" ・ ".join(parts))
@@ -847,8 +758,6 @@ def _render_detail_tab(df: pd.DataFrame, items: list[dict]) -> None:
         m3.metric("uniqueness", f"{row['uniqueness']:.2f}" if pd.notna(row['uniqueness']) else "—")
         m4.metric("leakage", str(row['leakage']) if pd.notna(row['leakage']) else "—")
         st.caption(f"source: `{row['source']}` ・ review: **{row['review_status']}**")
-        if is_kg and row.get("certification_reason"):
-            st.caption(f"認定の理由: {row['certification_reason']}")
 
     # rationale を本文として出す (chunk への参照)
     original = next((it for it in items if it.get("qa_id") == sel), None)
@@ -886,7 +795,7 @@ def _discover_data_sources(data_root: Path) -> tuple[list[tuple[str, list[str]]]
     """data_root 配下の (データセットdir, ファイル名) と chunks* dir を列挙する。
 
     reviewed/ はデータセットごとの入れ子 (reviewed/<データセット>/…) になったので、
-    直下1段だけ潜って `reviewed/raw_kg_v1` のような名前でも候補に出す。潜らないと
+    直下1段だけ潜って `reviewed/raw_v1` のような名前でも候補に出す。潜らないと
     人手のレビュー結果がこの画面から見えなくなる (監査 rank 3 の保存先一本化に伴う)。
     """
     datasets: list[tuple[str, list[str]]] = []
@@ -943,8 +852,8 @@ def _auto_pick_chunks(
     return best
 
 
-def _render_analysis_tab(df, items: list[dict], has_general: bool, has_kg: bool) -> None:
-    """分析タブ: 健全性 + 分布 (常時) + カバレッジ/品質/RAG/KG (折りたたみ)。"""
+def _render_analysis_tab(df, items: list[dict]) -> None:
+    """分析タブ: 健全性 + 分布 (常時) + カバレッジ/品質/RAG (折りたたみ)。"""
     # --- 健全性チェック ---
     st.markdown("### 健全性チェック")
     st.caption("rag_eval_dataset_r1_plan の目標値に対する現在地。")
@@ -997,7 +906,7 @@ def _render_analysis_tab(df, items: list[dict], has_general: bool, has_kg: bool)
               delta=None if quality_rate is None else ("健全" if quality_rate >= 0.7 else "要改善"),
               delta_color="normal" if (quality_rate or 0) >= 0.7 else "inverse")
     k5.metric("RAG検証通過率", rag_pass_text,
-              delta=None if rag_pass_rate is None else ("vector RAGで充足" if rag_pass_rate >= 0.7 else "KG候補多め"),
+              delta=None if rag_pass_rate is None else ("vector RAGで充足" if rag_pass_rate >= 0.7 else "RAGで解けない問い多め"),
               delta_color="off" if rag_pass_rate is None else ("normal" if rag_pass_rate >= 0.7 else "inverse"),
               help="rag_verification 未実行時は '—'")
 
@@ -1028,93 +937,77 @@ def _render_analysis_tab(df, items: list[dict], has_general: bool, has_kg: bool)
                      color_map=DIFFICULTY_COLORS, label_map=DIFFICULTY_LABELS),
             width="stretch",
         )
-    if has_general:
-        # 見出しも帯の満杯基準も目標値から組む。片方だけ直値だと、警告文は新しい
-        # 目標を語るのに帯と見出しは旧値のまま、という自己矛盾が同一画面に出る
-        # (監査 rank 46)。
-        lo_a, hi_a = TARGET_ABSTENTION
-        st.markdown(f"**棄権 (Abstention) 比率** (目標: {lo_a:.0%}-{hi_a:.0%})")
-        absten_n = int((df["category_primary"] == "Abstention").sum())
-        absten_r = absten_n / len(df) if len(df) else 0
-        st.progress(min(absten_r / hi_a, 1.0) if hi_a else 0.0,
-                    text=f"{absten_n} 件 / {len(df)} 件 = {absten_r:.1%}")
+    # 見出しも帯の満杯基準も目標値から組む。片方だけ直値だと、警告文は新しい
+    # 目標を語るのに帯と見出しは旧値のまま、という自己矛盾が同一画面に出る
+    # (監査 rank 46)。
+    lo_a, hi_a = TARGET_ABSTENTION
+    st.markdown(f"**棄権 (Abstention) 比率** (目標: {lo_a:.0%}-{hi_a:.0%})")
+    absten_n = int((df["category_primary"] == "Abstention").sum())
+    absten_r = absten_n / len(df) if len(df) else 0
+    st.progress(min(absten_r / hi_a, 1.0) if hi_a else 0.0,
+                text=f"{absten_n} 件 / {len(df)} 件 = {absten_r:.1%}")
 
     st.divider()
 
-    # --- 折りたたみ節: カバレッジ / 品質 / RAG / KG (データが無い節は出さない) ---
-    if has_general:
-        n_gap = sum(
-            1 for c in CATEGORY_ORDER for d in DIFF_ORDER
-            if int(((df["category_primary"] == c) & (df["retrieval_level"] == d)).sum()) == 0
-        )
-        with st.expander(
-            f"カバレッジ (25観点)　—　目標達成 {well_covered}/25 観点 ・ 未カバーセル {n_gap} 個",
-            expanded=False,
-        ):
-            st.markdown("#### カテゴリ × 検索難易度")
-            st.caption("赤背景セル = 0件 (Phase 2 の補充対象)")
-            st.altair_chart(_coverage_heatmap(df), width="stretch")
-            st.markdown(f"#### 25観点カバレッジ (目標: 各観点 最低 {ASPECT_MIN_PER}問)")
-            st.caption("赤縦線が目標下限。バーが赤線より右なら達成。")
-            st.altair_chart(_aspect_coverage_chart(df), width="stretch")
-            st.markdown("#### ドキュメント別件数")
-            doc_order = sorted(df["doc_id"].dropna().unique())
-            st.altair_chart(_row_bar(df, "doc_id", doc_order), width="stretch")
+    # --- 折りたたみ節: カバレッジ / 品質 / RAG (データが無い節は出さない) ---
+    n_gap = sum(
+        1 for c in CATEGORY_ORDER for d in DIFF_ORDER
+        if int(((df["category_primary"] == c) & (df["retrieval_level"] == d)).sum()) == 0
+    )
+    with st.expander(
+        f"カバレッジ (25観点)　—　目標達成 {well_covered}/25 観点 ・ 未カバーセル {n_gap} 個",
+        expanded=False,
+    ):
+        st.markdown("#### カテゴリ × 検索難易度")
+        st.caption("赤背景セル = 0件 (Phase 2 の補充対象)")
+        st.altair_chart(_coverage_heatmap(df), width="stretch")
+        st.markdown(f"#### 25観点カバレッジ (目標: 各観点 最低 {ASPECT_MIN_PER}問)")
+        st.caption("赤縦線が目標下限。バーが赤線より右なら達成。")
+        st.altair_chart(_aspect_coverage_chart(df), width="stretch")
+        st.markdown("#### ドキュメント別件数")
+        doc_order = sorted(df["doc_id"].dropna().unique())
+        st.altair_chart(_row_bar(df, "doc_id", doc_order), width="stretch")
 
-            st.markdown(f"#### 25観点リファレンス (目標: 各観点 ≥ {ASPECT_MIN_PER} 問)")
-            for cat in CATEGORY_ORDER:
-                aspects_in_cat = [a for a in ALL_ASPECTS if ASPECT_TO_CATEGORY.get(a) == cat]
-                n_achieved = sum(1 for a in aspects_in_cat if int(aspect_counts.get(a, 0)) >= ASPECT_MIN_PER)
-                cat_label = CATEGORY_LABELS.get(cat, cat)
-                with st.expander(f"**{cat_label}**  ({n_achieved} / {len(aspects_in_cat)} 観点が目標達成)",
-                                 expanded=False):
-                    rows = []
-                    for a in aspects_in_cat:
-                        cnt = int(aspect_counts.get(a, 0))
-                        status = "✓" if cnt >= ASPECT_MIN_PER else ("△" if cnt > 0 else "✗")
-                        rows.append({
-                            "状態": status, "観点": ASPECT_LABELS.get(a, a), "件数": cnt,
-                            "観点ID": a, "定義": ASPECT_DESCRIPTIONS.get(a, ""),
-                            "現場例": ASPECT_EXAMPLES.get(a, ""),
-                        })
-                    st.dataframe(
-                        pd.DataFrame(rows), width="stretch", hide_index=True,
-                        column_config={
-                            "状態": st.column_config.TextColumn(width="small"),
-                            "件数": st.column_config.NumberColumn(width="small"),
-                            "観点ID": st.column_config.TextColumn(width="small"),
-                            "観点": st.column_config.TextColumn(width="medium"),
-                            "定義": st.column_config.TextColumn(width="large"),
-                            "現場例": st.column_config.TextColumn(width="large"),
-                        },
-                    )
+        st.markdown(f"#### 25観点リファレンス (目標: 各観点 ≥ {ASPECT_MIN_PER} 問)")
+        for cat in CATEGORY_ORDER:
+            aspects_in_cat = [a for a in ALL_ASPECTS if ASPECT_TO_CATEGORY.get(a) == cat]
+            n_achieved = sum(1 for a in aspects_in_cat if int(aspect_counts.get(a, 0)) >= ASPECT_MIN_PER)
+            cat_label = CATEGORY_LABELS.get(cat, cat)
+            with st.expander(f"**{cat_label}**  ({n_achieved} / {len(aspects_in_cat)} 観点が目標達成)",
+                             expanded=False):
+                rows = []
+                for a in aspects_in_cat:
+                    cnt = int(aspect_counts.get(a, 0))
+                    status = "✓" if cnt >= ASPECT_MIN_PER else ("△" if cnt > 0 else "✗")
+                    rows.append({
+                        "状態": status, "観点": ASPECT_LABELS.get(a, a), "件数": cnt,
+                        "観点ID": a, "定義": ASPECT_DESCRIPTIONS.get(a, ""),
+                        "現場例": ASPECT_EXAMPLES.get(a, ""),
+                    })
+                st.dataframe(
+                    pd.DataFrame(rows), width="stretch", hide_index=True,
+                    column_config={
+                        "状態": st.column_config.TextColumn(width="small"),
+                        "件数": st.column_config.NumberColumn(width="small"),
+                        "観点ID": st.column_config.TextColumn(width="small"),
+                        "観点": st.column_config.TextColumn(width="medium"),
+                        "定義": st.column_config.TextColumn(width="large"),
+                        "現場例": st.column_config.TextColumn(width="large"),
+                    },
+                )
 
     with st.expander(f"品質スコア (判定LLM)　—　ゲート通過 {quality_text}", expanded=False):
         _render_quality_tab(df)
 
     if rag_verified > 0:
-        # KG候補は _is_kg_candidate 1本で数える (Web 版の見出しと同じ数字にする)
-        cand = df[df["kg_candidate"]]
-        n_cand = len(cand)
-        n_cand_cert = int((cand["certification_state"] == "certified").sum())
+        # RAG で解けない問いは _is_rag_unsolved 1本で数える (Web 版の見出しと同じ数字にする)
+        n_unsolved = int(df["rag_unsolved"].sum())
         with st.expander(
-            f"RAG検証 (実走)　—　検証済 {rag_verified} 件 ・ KG候補 (不一致・照合成立) {n_cand} 件"
-            f" (うち{CERTIFICATION_STATE_LABELS['certified']} {n_cand_cert})",
+            f"RAG検証 (実走)　—　検証済 {rag_verified} 件 ・ RAG で解けない問い (不一致・照合成立) "
+            f"{n_unsolved} 件",
             expanded=False,
         ):
             _render_rag_verify_tab(df)
-
-    if has_kg:
-        kg_mask = df["kg_query_type"].notna() | df["kg_novelty"].notna()
-        kg_n = int(kg_mask.sum())
-        n_cert = int((df.loc[kg_mask, "certification_state"] == "certified").sum())
-        n_uncert = int((df.loc[kg_mask, "certification_state"] == "uncertified").sum())
-        with st.expander(
-            f"KG-PoC (3軸)　—　{kg_n} 件 ・ {CERTIFICATION_STATE_LABELS['certified']} {n_cert}"
-            f" / {CERTIFICATION_STATE_LABELS['uncertified']} {n_uncert} 件",
-            expanded=False,
-        ):
-            _render_kg_tab(df)
 
 
 def main() -> None:
@@ -1173,19 +1066,8 @@ def main() -> None:
     st.sidebar.markdown("**② レビュー者 (reviewed_by)**")
     reviewer = st.sidebar.text_input("reviewer", args.reviewer, label_visibility="collapsed")
 
-    # ---- サイドバー 詳細設定 (トラック / チャンク) ----
+    # ---- サイドバー 詳細設定 (チャンク) ----
     with st.sidebar.expander("詳細設定", expanded=False):
-        track_options = {
-            "自動 (全track)": "all",
-            "general (25観点) のみ": "general",
-            "KG-PoC (3軸) のみ": "kg_poc",
-        }
-        default_track = getattr(args, "track", "all")
-        default_track_label = next((k for k, v in track_options.items() if v == default_track), "自動 (全track)")
-        track_filter = track_options[st.selectbox(
-            "トラックの表示", list(track_options),
-            index=list(track_options).index(default_track_label),
-        )]
         chunk_choices = ["自動 (一致する場所を探す)"] + chunk_dirs
         default_chunk = Path(args.chunks).name
         chunk_idx = chunk_choices.index(default_chunk) if default_chunk in chunk_choices else 0
@@ -1196,7 +1078,7 @@ def main() -> None:
     if not paths:
         st.error(f"ファイルが見つかりません: {pattern}")
         return
-    items, skipped = _load_items(tuple(str(p) for p in paths), track_filter=track_filter)
+    items, skipped = _load_items(tuple(str(p) for p in paths))
     df_all = _to_dataframe(items)
     if df_all.empty:
         st.warning("有効な QA がありません。データセットの選択を確認してください。")
@@ -1253,7 +1135,7 @@ def main() -> None:
         if (it.get("__source_path"), it.get("qa_id")) in df_keys
     ]
     review_state_key = (
-        "review_qas", sel_ds, track_filter,
+        "review_qas", sel_ds,
         tuple(sorted((str(source), str(qa_id)) for source, qa_id in df_keys)),
     )
     if st.session_state.get("_review_state_key") != review_state_key:
@@ -1280,9 +1162,6 @@ def main() -> None:
             legacy_review_mirror_path(data_root, source, reviewed_dir=reviewed_dir),
         )
 
-    has_general = bool((df["kg_query_type"].isna() & df["kg_novelty"].isna()).any())
-    has_kg = bool(df["kg_query_type"].notna().any() or df["kg_novelty"].notna().any())
-
     # ---- 3タブ: レビュー (既定) / 一覧 / 分析 ----
     tab_review, tab_list, tab_analysis = st.tabs(["レビュー", "一覧", "分析"])
 
@@ -1296,7 +1175,6 @@ def main() -> None:
             key_prefix="rv",
             show_header=True,
             input_label=f"reviewed → <b>{reviewed_dir}/&lt;データセット&gt;/&lt;元ファイル名&gt;</b>",
-            track_label=f"[{track_filter}]",
             on_save=_save_from_dashboard,
         )
 
@@ -1307,11 +1185,11 @@ def main() -> None:
         _render_detail_tab(df, items)
 
     with tab_analysis:
-        _render_analysis_tab(df, items, has_general, has_kg)
+        _render_analysis_tab(df, items)
 
 
 def _render_rag_verify_tab(df: pd.DataFrame) -> None:
-    """RAG検証タブ: vector RAG が trivial に解ける問いを識別して KG 候補を浮かび上がらせる。"""
+    """RAG検証タブ: vector RAG が trivial に解ける問いと、解けない問いを見分ける。"""
     verified_count = int(df["rag_answer_match"].notna().sum()) if "rag_answer_match" in df.columns else 0
     if verified_count == 0:
         st.warning("このデータには rag_verification がありません。'rageval-rag rag-verify' を先に走らせてください。")
@@ -1321,23 +1199,20 @@ def _render_rag_verify_tab(df: pd.DataFrame) -> None:
     n_match = int((df["rag_answer_match"] == "match").sum())
     n_partial = int((df["rag_answer_match"] == "partial").sum())
     n_no_match = int((df["rag_answer_match"] == "no_match").sum())
-    n_cand = int(df["kg_candidate"].sum())
-    n_cand_cert = int((df[df["kg_candidate"]]["certification_state"] == "certified").sum())
+    n_unsolved = int(df["rag_unsolved"].sum())
 
-    k1, k2, k3, k4, k5 = st.columns(5)
+    k1, k2, k3, k4 = st.columns(4)
     k1.metric("検証済QA", verified_count)
     k2.metric("一致 (vector RAGが正答)", n_match)
     k3.metric("部分一致", n_partial)
-    k4.metric("KG候補 (不一致・照合成立)", n_cand, delta=f"不一致 {n_no_match}件のうち",
-              delta_color="off")
-    # 候補の条件は変えず、認定の状態で内訳を出すだけ (不認定は対照群として残す, 2026-11-13)
-    k5.metric(f"KG候補のうち{CERTIFICATION_STATE_LABELS['certified']}", n_cand_cert)
+    k4.metric("RAG で解けない問い (不一致・照合成立)", n_unsolved,
+              delta=f"不一致 {n_no_match}件のうち", delta_color="off")
 
     st.divider()
 
     # --- 一致判定の分布 ---
     st.markdown("#### 一致判定の分布")
-    st.caption("緑=一致 / 黄=部分一致 / 赤=不一致。赤が多いほど vector RAG では拾えていない問い (KG候補)。")
+    st.caption("緑=一致 / 黄=部分一致 / 赤=不一致。赤が多いほど vector RAG では拾えていない問い。")
     verified_df = df.dropna(subset=["rag_answer_match"])
     st.altair_chart(
         _row_bar(
@@ -1431,36 +1306,33 @@ def _render_rag_verify_tab(df: pd.DataFrame) -> None:
         else:
             st.info("観点情報がありません。")
     else:
-        st.info("観点情報がありません (KG-PoC track の可能性)。")
+        st.info("観点情報がありません。")
 
     st.divider()
 
-    # --- KG-opportunity 候補リスト ---
-    st.markdown("#### KG候補リスト (vector RAG が落とした問い)")
+    # --- RAG で解けない問いの一覧 ---
+    st.markdown("#### RAG で解けない問いの一覧 (vector RAG が落とした問い)")
     st.caption(
         "judge が答えあり と認めた、または未判定で、vector RAG が落とした問い。"
         "判定そのものが失敗した行 (照合不能) は障害由来なので含めない"
     )
-    # 条件は _is_kg_candidate 1か所 (Web 版の isKgCandidate と同じ)。合格線は
-    # ANSWERABILITY_PASS を引く。増産すべき QA を人が選び出す一覧なので、ここだけ
-    # 旧値のまま残ると何の警告も出ずに選定が古い線で走る (監査 rank 45)。
-    cand = df[df["kg_candidate"]].copy()
+    # 条件は _is_rag_unsolved 1か所 (Web 版の判定と同じ)。合格線は
+    # ANSWERABILITY_PASS を引く。人が選び出す一覧なので、ここだけ旧値のまま
+    # 残ると何の警告も出ずに選定が古い線で走る (監査 rank 45)。
+    cand = df[df["rag_unsolved"]].copy()
     if cand.empty:
-        st.success("KG候補に該当する問いはありません。vector RAG が十分にカバーしています。")
+        st.success("RAG で解けない問いはありません。vector RAG が十分にカバーしています。")
     else:
         def _cand_tag(r) -> str:
             lst = r["aspect_list"]
             if isinstance(lst, list) and lst:
                 return ", ".join(ASPECT_LABELS.get(a, a) for a in lst)
-            b = r.get("kg_eval_bucket")
-            return KG_EVAL_BUCKET_LABELS.get(b, b) if isinstance(b, str) else ""
+            return ""
 
         cand["観点"] = cand.apply(_cand_tag, axis=1)
-        cand["認定"] = cand.apply(_cert_text, axis=1)
         view = cand[[
             "qa_id", "観点", "question", "answer",
             "rag_answer", "rag_retrieval_hit", "answerability",
-            "認定", "certification_reason",
         ]].rename(columns={
             "qa_id":             "QA-ID",
             "question":          "質問",
@@ -1468,15 +1340,12 @@ def _render_rag_verify_tab(df: pd.DataFrame) -> None:
             "rag_answer":        "RAG の回答",
             "rag_retrieval_hit": "検索命中",
             "answerability":     "答えやすさ",
-            "certification_reason": "認定の理由",
         })
         st.dataframe(
             view, width="stretch", hide_index=True, height=420,
             column_config={
                 "QA-ID": st.column_config.TextColumn(width="small"),
-                "観点": st.column_config.TextColumn(width="medium", help="general: 観点 / KG-PoC: 集計区分"),
-                "認定": st.column_config.TextColumn(width="small"),
-                "認定の理由": st.column_config.TextColumn(width="medium"),
+                "観点": st.column_config.TextColumn(width="medium"),
                 "質問": st.column_config.TextColumn(width="large"),
                 "正答": st.column_config.TextColumn(width="large"),
                 "RAG の回答": st.column_config.TextColumn(
@@ -1493,211 +1362,6 @@ def _render_rag_verify_tab(df: pd.DataFrame) -> None:
                          f"({ANSWERABILITY_PASS:g}以上で 'judge は答えあり' と認定)",
                 ),
             },
-        )
-
-
-def _render_kg_tab(df: pd.DataFrame) -> None:
-    """KG-PoC dashboard: 集計区分 × 未知性の行列 + 認定 + 関係の種類 + LLM既知性。"""
-    from rageval_rag.tracks.kg_poc import (
-        ALL_KG_NOVELTY,
-        KG_NOVELTY_LABELS,
-        LLM_KNOWLEDGE_LABELS,
-    )
-
-    st.markdown("### KG-PoC 評価設計フレーム")
-    st.caption("3軸タグ (集計区分 × 未知性 × LLM既知性) の配分と、認定の関門の結果")
-
-    # 総数は Web 版の isKg と同じく「型か未知性のどちらかがある問い」で数える。
-    # 行列には区分と未知性の両方がある問いだけが入る。
-    kg_df = df[df["kg_query_type"].notna() | df["kg_novelty"].notna()]
-    if kg_df.empty:
-        st.warning("KG-PoC track の QA が見つかりません。`rageval-rag generate --track kg_poc` で生成してください。")
-        return
-
-    # KPIs
-    n_total = len(kg_df)
-    n_probed = int(kg_df["llm_knowledge"].notna().sum())
-    n_unknown = int((kg_df["llm_knowledge"] == "unknown").sum())
-    k1, k2, k3 = st.columns(3)
-    k1.metric("KG-PoC 総数", n_total)
-    k2.metric("プロービング済", f"{n_probed}/{n_total}")
-    k3.metric("LLM未知 (RAG必須)", n_unknown)
-
-    # 認定の状態 (派生欄 certification_state。certified だけを見ると未適用が
-    # 全部「認定」に見えるので、状態の欄で数える, 2026-11-13)
-    cert_counts = kg_df["certification_state"].value_counts()
-    for col, s in zip(st.columns(len(CERTIFICATION_STATES)), CERTIFICATION_STATES):
-        col.metric(CERTIFICATION_STATE_LABELS.get(s, s), int(cert_counts.get(s, 0)))
-    st.caption(
-        "認定 = 型別表の条件を実測で満たした (KG が要る) / 不認定 = 対照群として保持し、"
-        "「KG が要る」の集計から外す / 未適用 = 認定の関門をまだ掛けていない / "
-        "対象外 = 経路の記録 (kg_path) が無い"
-    )
-
-    if n_probed == 0:
-        st.info("`rageval-rag probe --in <jsonl>` を実行すると、LLM既知性が判定されます。")
-    n_pending = int(cert_counts.get("pending", 0))
-    if n_pending:
-        # 2026-11-14: --dry-run は件数を出すだけで書かないので、2段の手順として書く。
-        # Web 版はレビューのミラーがあればそちらを読むので、その旨も添える
-        # (Web 版 KgTab.tsx の案内と同じ文面)
-        st.info(
-            f"認定が未適用の問いが {n_pending} 件あります。"
-            "`uv run rageval-rag certify --in <jsonl> --dry-run` で件数を確かめ、"
-            "`--dry-run` を外して流し直すと、測り直さずに保存済みの実測だけで書き込まれます。"
-            "Web 版はレビューのミラー (data/reviewed/<データセット>/<ファイル名>) があれば"
-            "そちらを読むので、ミラーにも `--in` で掛けてください。"
-        )
-
-    st.markdown("#### 集計区分 × 未知性 マトリクス")
-    st.caption(
-        "行は集計区分。おとり・グラフに無い参照は型の札 (否定・網羅 / マルチホップ) を借りているが、"
-        "確かめている力が型と違うので系統の行で数える。セル数 = QA件数。0件セルは薄い色で表示。"
-    )
-
-    rows = []
-    for b in ALL_KG_EVAL_BUCKETS:
-        for nov in ALL_KG_NOVELTY:
-            in_cell = (kg_df["kg_eval_bucket"] == b) & (kg_df["kg_novelty"] == nov)
-            rows.append({
-                "query_type":      KG_EVAL_BUCKET_LABELS.get(b, b),
-                "novelty":         KG_NOVELTY_LABELS[nov],
-                "count":           int(in_cell.sum()),
-                "count_unknown":   int((in_cell & (kg_df["llm_knowledge"] == "unknown")).sum()),
-                "count_certified": int((in_cell & (kg_df["certification_state"] == "certified")).sum()),
-            })
-    mdf = pd.DataFrame(rows)
-    bucket_sort = [KG_EVAL_BUCKET_LABELS.get(b, b) for b in ALL_KG_EVAL_BUCKETS]
-
-    # Domain は 0 を起点にして、低件数でも色のグラデーションが見える
-    max_count = max(1, int(mdf["count"].max()))
-    rects = (
-        alt.Chart(mdf)
-        .mark_rect(stroke="white", strokeWidth=2)
-        .encode(
-            x=alt.X("novelty:N", sort=[KG_NOVELTY_LABELS[n] for n in ALL_KG_NOVELTY],
-                    title="未知性", axis=alt.Axis(labelFont=JP_FONT, titleFont=JP_FONT)),
-            y=alt.Y("query_type:N", sort=bucket_sort,
-                    title="集計区分", axis=alt.Axis(labelFont=JP_FONT, titleFont=JP_FONT)),
-            color=alt.condition(
-                "datum.count == 0",
-                alt.value("#F0F0F0"),  # 0件 = 薄いグレー
-                alt.Color(
-                    "count:Q",
-                    scale=alt.Scale(
-                        scheme="yelloworangered",
-                        domain=[0, max_count],
-                    ),
-                    legend=alt.Legend(title="件数", titleFont=JP_FONT),
-                ),
-            ),
-            tooltip=[
-                alt.Tooltip("query_type:N", title="集計区分"),
-                alt.Tooltip("novelty:N", title="未知性"),
-                alt.Tooltip("count:Q", title="件数"),
-                alt.Tooltip("count_unknown:Q", title="うちLLM未知"),
-                alt.Tooltip("count_certified:Q", title="うち認定"),
-            ],
-        )
-    )
-    # 件数によって自動的に色のコントラスト確保。高件数=濃赤、低件数=黄色
-    text = (
-        alt.Chart(mdf)
-        .mark_text(fontSize=16, font=JP_FONT, fontWeight="bold")
-        .encode(
-            x=alt.X("novelty:N", sort=[KG_NOVELTY_LABELS[n] for n in ALL_KG_NOVELTY]),
-            y=alt.Y("query_type:N", sort=bucket_sort),
-            text="count:Q",
-            color=alt.condition(
-                f"datum.count > {max_count * 0.6}",
-                alt.value("white"),
-                alt.value("#111"),
-            ),
-        )
-    )
-    st.altair_chart((rects + text).properties(height=36 * len(ALL_KG_EVAL_BUCKETS)), width="stretch")
-    n_in_matrix = int(mdf["count"].sum())
-    if n_in_matrix < len(kg_df):
-        st.caption(f"区分か未知性の無い {len(kg_df) - n_in_matrix} 件は行列に入らない。")
-
-    # 区分別の認定 (件数のある区分だけ)
-    st.markdown("#### 区分別の認定")
-    st.caption("不認定も捨てずに対照群として残す。")
-    # 区分 (型も供給系統も) の無い KG 問いは表に入らない。行列と同じく件数を書き添え、
-    # 表の合計が上のタイルと合わない理由を残す (2026-11-14)
-    n_no_bucket = int((~kg_df["kg_eval_bucket"].isin(ALL_KG_EVAL_BUCKETS)).sum())
-    if n_no_bucket:
-        st.caption(f"区分の無い {n_no_bucket} 件 (型の札も供給系統も無い KG 問い) は表に入らない。")
-    cert_rows = []
-    for b in ALL_KG_EVAL_BUCKETS:
-        sub = kg_df[kg_df["kg_eval_bucket"] == b]
-        if sub.empty:
-            continue
-        counts = sub["certification_state"].value_counts()
-        row = {"集計区分": KG_EVAL_BUCKET_LABELS.get(b, b), "件数": len(sub)}
-        for s in CERTIFICATION_STATES:
-            row[CERTIFICATION_STATE_LABELS.get(s, s)] = int(counts.get(s, 0))
-        cert_rows.append(row)
-    if cert_rows:
-        st.dataframe(pd.DataFrame(cert_rows), width="stretch", hide_index=True)
-
-    # 関係の種類 (主札)
-    st.markdown("#### 関係の種類 (主札)")
-    st.caption(
-        "経路の辺の述語から引き、最も特定的な札を主札とする (明示の札があればそれを優先)。"
-        "既存の知識グラフから作る問いは骨格を依存系の述語に限るので、分類・階層と同一・別名は"
-        "仕組みのうえで0件になる (コーパスの性質ではない)。"
-    )
-    rel_df = kg_df.assign(
-        rel_cat=kg_df["primary_relation_category"].apply(
-            lambda v: v if isinstance(v, str) else NO_RELATION_CATEGORY
-        )
-    )
-    rel_order = list(ALL_KG_RELATION_CATEGORIES) + [NO_RELATION_CATEGORY]
-    st.altair_chart(
-        _row_bar(
-            rel_df, "rel_cat", rel_order,
-            label_map={**KG_RELATION_CATEGORY_LABELS, NO_RELATION_CATEGORY: "札なし"},
-            height_per_row=32,
-        ),
-        width="stretch",
-    )
-
-    # 不認定の一覧
-    st.markdown("#### 不認定の一覧")
-    uncert = kg_df[kg_df["certification_state"] == "uncertified"]
-    if uncert.empty:
-        st.success("不認定の問いはありません。")
-    else:
-        st.dataframe(
-            pd.DataFrame({
-                "QA-ID": uncert["qa_id"],
-                "集計区分": uncert["kg_eval_bucket"].map(
-                    lambda b: KG_EVAL_BUCKET_LABELS.get(b, b) if isinstance(b, str) else "—"
-                ),
-                "理由": uncert["certification_reason"],
-            }),
-            width="stretch", hide_index=True,
-            column_config={"理由": st.column_config.TextColumn(width="large")},
-        )
-
-    # LLM-knowledge breakdown by axis
-    if n_probed > 0:
-        st.markdown("#### LLM既知性内訳 (プロービング結果)")
-        st.caption("「未知」セルが多いほど、KG-RAG 検証用データとして価値が高い (RAG 無しで答えられないため)")
-
-        order = ["unknown", "known"]
-        knowledge_labels = {k: LLM_KNOWLEDGE_LABELS[k] for k in order}
-        st.altair_chart(
-            _row_bar(
-                kg_df.dropna(subset=["llm_knowledge"]),
-                "llm_knowledge",
-                order,
-                color_map={"unknown": "#ef4444", "known": "#94a3b8"},
-                label_map=knowledge_labels,
-                show_legend=True,
-            ),
-            width="stretch",
         )
 
 
