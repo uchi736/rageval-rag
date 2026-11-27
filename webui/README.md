@@ -1,5 +1,9 @@
 # rageval-rag Web UI (React 版) — 起動・操作マニュアル
 
+> このディレクトリのソースとビルド (`dist/`) は rageval から分割する前の版のままで、本書もその画面を説明している
+> (ナレッジグラフ用の節やトラックの切り替えの記述を含む)。分割後の webapi との組み合わせで動かない箇所は
+> リポジトリ直下の [README.md](../README.md) の「React 版 Web UI」の注意を参照。
+
 Streamlit 版 (`rageval-rag review` / `rageval-rag stats`) と同じデータ・同じ保存先を扱う、
 React 製のレビュー + 分析画面。Streamlit 版はそのまま残っており、併用できる。
 
