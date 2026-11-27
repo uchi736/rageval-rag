@@ -37,16 +37,8 @@ from .sampling import (
     score_retrieval_level,
 )
 from .schema import Chunk, GenerationInfo, QAItem
-from .tracks.kg_poc import (
-    ALL_KG_NOVELTY,
-    ALL_KG_QUERY_TYPES,
-    KG_NOVELTY_DESCRIPTIONS,
-    KG_QUERY_TYPE_DESCRIPTIONS,
-    SYNTH_ONLY_QUERY_TYPES,
-)
 
 DEFAULT_PROMPT = "prompts/generate.md"
-DEFAULT_PROMPT_KG = "prompts/generate_kg_poc.md"
 # 種と台帳の既定パスは sampling.SEEDS_DIR の1定義から作る。台帳を読む側と
 # 別々に直書きしていたため、コーパスを替えて台帳を作り直すと「CLI 経由だけ新台帳・
 # filter/enrich は旧台帳」という食い違いが無警告で起きていた (2026-08-08 監査 rank 30)。
@@ -95,97 +87,6 @@ def _build_spec(rng: random.Random) -> dict[str, Any]:
     }
 
 
-def _build_spec_kg_from_cell(rng: random.Random, qt: str, nov: str) -> dict[str, Any]:
-    """Build spec for a given (query_type, novelty) cell already chosen by the
-    distribution scheduler. 難易度はここでは決めない (生成後に確定する)。"""
-    return {
-        "kg_query_type": qt,
-        "kg_query_type_desc": KG_QUERY_TYPE_DESCRIPTIONS[qt],
-        "kg_novelty": nov,
-        "kg_novelty_desc": KG_NOVELTY_DESCRIPTIONS[nov],
-    }
-
-
-# generate で作ってよい型。合成の雛形でだけ作る型 (集合の差・版改正) は、既定の
-# 等分配分にも --mix にも入れない (設計書2章, 2026-11-13)。素材キー表
-# KG_SAMPLER_KEYS もこの型 × 未知性のセルだけを持つ。
-GENERATABLE_KG_QUERY_TYPES: tuple[str, ...] = tuple(
-    qt for qt in ALL_KG_QUERY_TYPES if qt not in SYNTH_ONLY_QUERY_TYPES
-)
-
-
-def parse_kg_mix(spec: str) -> list[tuple[str, str, int]]:
-    """Parse `--mix` string like
-        "multi_hop:unknown_relation=5, traceability:procedural_relation=3"
-    Returns [(query_type, novelty, count), ...]. Raises on invalid format/values.
-    """
-    out: list[tuple[str, str, int]] = []
-    for entry in spec.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        if "=" not in entry or ":" not in entry:
-            raise ValueError(
-                f"--mix entry '{entry}' must be 'query_type:novelty=N' format"
-            )
-        cell_part, count_part = entry.split("=", 1)
-        qt, nov = (s.strip() for s in cell_part.split(":", 1))
-        if qt in SYNTH_ONLY_QUERY_TYPES:
-            raise ValueError(
-                f"kg_query_type '{qt}' は合成の雛形でだけ作る型で、generate では作らない "
-                f"(合成専用: {SYNTH_ONLY_QUERY_TYPES})。allowed: {GENERATABLE_KG_QUERY_TYPES}"
-            )
-        if qt not in GENERATABLE_KG_QUERY_TYPES:
-            raise ValueError(f"unknown kg_query_type '{qt}'. allowed: {GENERATABLE_KG_QUERY_TYPES}")
-        if nov not in ALL_KG_NOVELTY:
-            raise ValueError(f"unknown kg_novelty '{nov}'. allowed: {ALL_KG_NOVELTY}")
-        try:
-            n = int(count_part.strip())
-        except ValueError:
-            raise ValueError(f"count '{count_part}' is not an integer (entry: {entry})")
-        if n <= 0:
-            raise ValueError(f"count must be > 0 (entry: {entry})")
-        out.append((qt, nov, n))
-    if not out:
-        raise ValueError("--mix is empty")
-    return out
-
-
-def _build_kg_cell_queue(
-    n: int,
-    mix: Optional[list[tuple[str, str, int]]],
-    rng: random.Random,
-) -> list[tuple[str, str]]:
-    """Return a list of (query_type, novelty) cells of length n.
-
-    - If mix is given: expand each (qt, nov, count) into `count` copies, shuffle,
-      and truncate/pad to n.
-    - Otherwise: equal distribution across all 15 cells (round-robin shuffled).
-    """
-    queue: list[tuple[str, str]] = []
-    if mix:
-        for qt, nov, count in mix:
-            queue.extend([(qt, nov)] * count)
-        rng.shuffle(queue)
-        if len(queue) >= n:
-            return queue[:n]
-        # If mix total < n, pad with random cells from the mix
-        deficit = n - len(queue)
-        pool = [(qt, nov) for qt, nov, _ in mix]
-        queue.extend(rng.choices(pool, k=deficit))
-        rng.shuffle(queue)
-        return queue
-    # equal distribution across all 15 cells (合成専用の型は除く)
-    all_cells = [(qt, nov) for qt in GENERATABLE_KG_QUERY_TYPES for nov in ALL_KG_NOVELTY]
-    base, rem = divmod(n, len(all_cells))
-    for cell in all_cells:
-        queue.extend([cell] * base)
-    if rem > 0:
-        queue.extend(rng.sample(all_cells, k=rem))
-    rng.shuffle(queue)
-    return queue
-
-
 def _bump(counter: dict[tuple[str, str], int], key: str, reason: str) -> None:
     """層別 (素材キー × 理由) の件数を1つ増やす。"""
     counter[(key, reason)] = counter.get((key, reason), 0) + 1
@@ -196,10 +97,9 @@ def early_skip_reason(sampler_key: str, anchors: list[Chunk]) -> Optional[str]:
 
     成立するなら None。異 doc 跨ぎが本質の戦略で sampler が単一 doc に縮退した組を
     ここで落とさないと、「multi-doc の問いを作れ」と LLM に頼んでも物理的に成立せず
-    偽 traceability が量産される。
-    例外: 同一文書内の遠隔対を認める戦略 (min_same_doc_gap を持つもの) は、本丸の
-    チャンク単位化 (2026-07-01) 以降、位置差がその値以上なら一級素材として通す
-    (ここを塞いだままだと 09_kagi の遠隔参照 334 対が全部捨てられる)。
+    偽の多文書問題が量産される。
+    例外: 同一文書内の遠隔対を認める戦略 (min_same_doc_gap を持つもの) は、
+    位置差がその値以上なら一級素材として通す。
     位置差の出所は sampling 側の戦略定義1箇所だけ — 直値を写すと素材選びと
     食い違って「素材は通したのに生成が黙って捨てる」が起きる (2026-08-08 監査 rank 15)。
     理由は層別に数えるための短い文言で返す。
@@ -269,146 +169,27 @@ def _render_generate_prompt(
     return render(prompt_body, variables)
 
 
-def _format_connection_block(anchors: list[Chunk]) -> str:
-    """チャンク間の接続根拠を列挙するブロック (v2.1)。
-
-    Gemma は2チャンクを並べただけでは接続を見つけられず片方に寄る
-    (rationale 単一doc スキップで全滅した実測あり)。接続根拠は選定時に
-    機械確認済みなので、発見をモデル任せにせずプロンプトで手渡す。
-    """
-    if len(anchors) < 2:
-        return ""
-    lines: list[str] = []
-    for i in range(len(anchors)):
-        for j in range(i + 1, len(anchors)):
-            a, b = anchors[i], anchors[j]
-            if a.doc_id == b.doc_id:
-                blob_b = b.text + " " + " ".join(b.section_path)
-                blob_a = a.text + " " + " ".join(a.section_path)
-                hits = [r for r in (a.references or []) if r in blob_b]
-                hits += [r for r in (b.references or []) if r in blob_a and r not in hits]
-                if hits:
-                    lines.append(
-                        f"- チャンク{i+1} ↔ チャンク{j+1}: 同一文書内の遠隔参照。"
-                        f"参照『{'、'.join(hits[:3])}』が互いの本文・章立てに現れる"
-                    )
-                else:
-                    lines.append(f"- チャンク{i+1} ↔ チャンク{j+1}: 同一文書内の遠隔チャンク")
-            else:
-                desc = _sampling.CROSS_DOC_POLICY.describe_join(a, b)
-                if desc:
-                    lines.append(f"- チャンク{i+1} ↔ チャンク{j+1}: {desc}")
-    if not lines:
-        return ""
-    return (
-        "# ★チャンク間の接続根拠 (選定時に機械確認済み — v2.1)\n\n"
-        + "\n".join(lines)
-        + "\n\n**この接続を問いの軸にすること。** 接続と無関係な2題を強引に繋がない。"
-        " 出力ではまず `connection` に上の接続を自分の言葉で1文にしてから question を書き、"
-        " rationale には**接続の両側 (各チャンク) から必ず1件ずつ**引用を入れること。"
-    )
-
-
-def _render_generate_prompt_kg(
-    prompt_body: str, anchors: list[Chunk], spec: dict[str, Any], few_shot: list[dict]
-) -> str:
-    """KG-PoC variant: substitute kg_query_type / kg_novelty into prompt."""
-    variables = {
-        "anchor_chunks_block": _format_anchor_chunks_block(anchors),
-        "anchor_connection_block": _format_connection_block(anchors),
-        "few_shot": json.dumps(few_shot, ensure_ascii=False, indent=2),
-        "kg_query_type": spec["kg_query_type"],
-        "kg_query_type_desc": spec["kg_query_type_desc"],
-        "kg_novelty": spec["kg_novelty"],
-        "kg_novelty_desc": spec["kg_novelty_desc"],
-    }
-    return render(prompt_body, variables)
-
-
-# (kg_query_type, kg_novelty) → 素材キー (AnchorSampler の互換述語・戦略の引き当て先)。
-# 2026-08-08 監査 rank 25: if 連鎖で組み立てていたため、single_fact が既存観点
-# "quantitative_calc" を流用しており、互換述語 _has_numeric_calc でアンカーが
-# 数量系チャンクだけに黙って絞られていた (chunks_plant 3175→1407)。
-# 素材キーはここが唯一の対応表で、キーは全て sampling 側に明示登録してある。
-#
-# 関係を問う組は、埋め込み類似ペア (似ているだけで関係が無い) ではなく実在参照
-# (第N条→本文/別表) で繋がったペアを使う。類似ペアで作った multi_hop/aggregation は
-# 判定で answerability/grounding=3 で大量死した。
-# aggregation は列挙系なので類似散在 (multi_source_integration) を使えるが、
-# 関係・手順の未知性セルでは参照辿りの方が素材が揃う。
-KG_SAMPLER_KEYS: dict[tuple[str, str], str] = {
-    ("single_fact",         "unknown_term"):        "kg_single_fact",
-    ("single_fact",         "unknown_relation"):    "kg_single_fact",
-    ("single_fact",         "procedural_relation"): "kg_single_fact",
-    ("multi_hop",           "unknown_term"):        "reference_follow",
-    ("multi_hop",           "unknown_relation"):    "reference_follow",
-    ("multi_hop",           "procedural_relation"): "reference_follow",
-    ("aggregation",         "unknown_term"):        "multi_source_integration",
-    ("aggregation",         "unknown_relation"):    "reference_follow",
-    ("aggregation",         "procedural_relation"): "reference_follow",
-    ("traceability",        "unknown_term"):        "reference_follow",
-    ("traceability",        "unknown_relation"):    "reference_follow",
-    ("traceability",        "procedural_relation"): "reference_follow",
-    ("negation_exhaustive", "unknown_term"):        "reference_follow",
-    ("negation_exhaustive", "unknown_relation"):    "reference_follow",
-    ("negation_exhaustive", "procedural_relation"): "reference_follow",
-}
-
-
-def kg_sampler_key(spec: dict[str, Any]) -> str:
-    """KG の (型, 未知性) セルに対応する素材キーを表から引く。
-
-    表に無いセルは fail-closed で落とす。裸の else で multi_hop 用の素材へ倒すと、
-    型を足したときにその型だけ黙って別の素材で作られる。
-    """
-    cell = (spec["kg_query_type"], spec["kg_novelty"])
-    try:
-        return KG_SAMPLER_KEYS[cell]
-    except KeyError:
-        raise ValueError(
-            f"素材キーが未登録のセル: {cell[0]}×{cell[1]}. "
-            f"generate.KG_SAMPLER_KEYS に登録してから生成すること"
-        ) from None
-
-
 def generate_batch(
     chunks_dir: Path,
     out_dir: Path,
     *,
     n: int,
     model: str,
-    track: str = "general",
     prompt_path: Optional[Path] = None,
     seeds_path: Path = Path(DEFAULT_SEEDS),
     seed: int = 42,
     llm: Optional[LLMCaller] = None,
-    kg_mix: Optional[list[tuple[str, str, int]]] = None,
     anchor_pairs_path: Optional[Path] = DEFAULT_ANCHOR_PAIRS,
     doc_aliases_path: Optional[Path] = DEFAULT_DOC_ALIASES,
     standard_prefixes_path: Optional[Path] = DEFAULT_STANDARD_PREFIXES_LEDGER,
     min_same_doc_gap: Optional[int] = None,
 ) -> Path:
-    """Generate a batch of QAs. `track` chooses between general / kg_poc.
-
-    For track='kg_poc':
-      - If kg_mix is provided, generate exactly those (query_type, novelty)
-        cells with the specified counts.
-      - Otherwise, equal distribution across all 15 cells.
-    """
+    """Generate a batch of QAs (観点は25観点から毎回1つを乱数で選ぶ)。"""
     chunks = load_chunks(chunks_dir)
     if not chunks:
         raise RuntimeError(f"No chunks found under {chunks_dir}")
 
-    # Resolve track-specific prompt + spec/render functions
-    if track == "kg_poc":
-        default_prompt = Path(DEFAULT_PROMPT_KG)
-        render_fn = _render_generate_prompt_kg
-        sampler_key_fn = kg_sampler_key
-    else:
-        default_prompt = Path(DEFAULT_PROMPT)
-        render_fn = _render_generate_prompt
-        sampler_key_fn = lambda s: s["aspect"]
-    prompt_path = prompt_path or default_prompt
+    prompt_path = prompt_path or Path(DEFAULT_PROMPT)
 
     rng = random.Random(seed)
     meta, body = load_prompt(str(prompt_path))
@@ -450,13 +231,6 @@ def generate_batch(
 
     caller = llm or llm_generate
 
-    # Build per-iteration spec source.
-    # general: random aspect per iteration (existing behavior).
-    # kg_poc: pre-built cell queue (explicit mix or equal distribution).
-    cell_queue: list[tuple[str, str]] = []
-    if track == "kg_poc":
-        cell_queue = _build_kg_cell_queue(n, kg_mix, rng)
-
     # 異文書跨ぎが必須の素材キーは戦略表 (requires_multi_doc) から導く。手書きの集合を
     # 繰り返しの内側に置くと、多文書戦略を足したときに早期棄却をすり抜ける。
     multi_doc_required = _sampling.multi_doc_required_aspects()
@@ -467,12 +241,8 @@ def generate_batch(
     written = 0
     with out_path.open("w", encoding="utf-8") as f:
         for i in range(n):
-            if track == "kg_poc":
-                qt, nov = cell_queue[i]
-                spec = _build_spec_kg_from_cell(rng, qt, nov)
-            else:
-                spec = _build_spec(rng)
-            sampler_key = sampler_key_fn(spec)
+            spec = _build_spec(rng)
+            sampler_key = spec["aspect"]
             anchors = sampler.select(sampler_key, rng)
             if anchors is None:
                 # コーパスがこの観点の組成 (複数チャンク/複数文書) を作れない → skip
@@ -490,7 +260,7 @@ def generate_batch(
                     _bump(early_skips, sampler_key, reason)
                     continue
             few_shot = _sample_seeds(seeds_path, rng, k=3)
-            prompt = render_fn(body, anchors, spec, few_shot)
+            prompt = _render_generate_prompt(body, anchors, spec, few_shot)
             try:
                 # max_tokens は 4096 に明示。
                 # Gemma 4 26B-A4B (ctx=16384) に対し prompt 入力が ~8000 token 近くに
@@ -506,20 +276,12 @@ def generate_batch(
                 # v2.1: connection (接続の一文) はスキーマ外の足場。取り出して
                 # difficulty_rationale に残す (レビューUIで見える)。
                 connection = str(data.pop("connection", "") or "").strip()
-                # Stable qa_id: track-specific key
-                spec_key = spec.get("aspect") or spec.get("kg_query_type", "?")
-                data["qa_id"] = _stable_qa_id(data.get("question", ""), anchors, spec_key)
+                data["qa_id"] = _stable_qa_id(data.get("question", ""), anchors, spec["aspect"])
                 data["generation"] = GenerationInfo(
                     model=model,
                     prompt_version=prompt_version,
                     generated_at=datetime.now(),
                 ).model_dump(mode="json")
-                # Force-override what we asked the LLM to produce. The LLM
-                # frequently downgrades (e.g., asked for multi_hop, returns
-                # single_fact), which silently re-skews the distribution.
-                if track == "kg_poc":
-                    data["kg_query_type"] = spec["kg_query_type"]
-                    data["kg_novelty"] = spec["kg_novelty"]
                 qa = QAItem.model_validate(data)
                 # 生成LLM は doc_id 欄に chunk_id (foo__c0012) を書くことがある。
                 # 保存前に正規化して chunk_id は本来の欄へ移す。歪んだまま保存すると
@@ -552,9 +314,9 @@ def generate_batch(
                 continue
 
             # Post-gen sanity check: 多 doc アンカーを渡したのに rationale が 1 doc しか
-            # 持たないと、traceability/multi_hop の本質である異 doc 横断が成立しない。
+            # 持たないと、多文書の観点の本質である異 doc 横断が成立しない。
             # sampling 側は 2 doc 渡すよう指定済みなのに Gemma が 1 doc に縮める事例があった
-            # (v1.7 smoke では traceability 18件中 全件が rationale 単一 doc に縮退)。
+            # (v1.7 smoke では 18件中 全件が rationale 単一 doc に縮退)。
             mismatch = detect_single_doc_rationale_with_multi_anchor(qa, anchors)
             if mismatch:
                 anchor_docs, rat_docs = mismatch
@@ -564,7 +326,7 @@ def generate_batch(
                 )
                 continue
 
-            # Post-gen sanity check: 場所当て (条文の所在だけ尋ねる) は KG-RAG 評価に
+            # Post-gen sanity check: 場所当て (条文の所在だけ尋ねる) は RAG 評価に
             # 値しない。「どの条文」「第何条」等の場所探索表現を検出して落とす。
             place_findings = detect_place_finding_question(qa.question)
             if place_findings:
@@ -639,10 +401,9 @@ def generate_batch(
             sampler.commit(anchors)
             if len(anchors) > 1:
                 doc_ids = "+".join(sorted({c.doc_id for c in anchors}))
-                tag = spec.get("aspect") or f"{spec.get('kg_query_type')}×{spec.get('kg_novelty')}"
-                print(f"[generate] {qa.qa_id} {tag} anchors={len(anchors)} docs={doc_ids}")
+                print(f"[generate] {qa.qa_id} {spec['aspect']} anchors={len(anchors)} docs={doc_ids}")
 
-    print(f"[generate] wrote {written}/{n} QAs to {out_path} (track={track})")
+    print(f"[generate] wrote {written}/{n} QAs to {out_path}")
     if early_skips:
         total = sum(early_skips.values())
         print(f"[generate] 素材段階で捨てた {total} 件の内訳 (素材キー / 理由 — "
@@ -729,7 +490,7 @@ def detect_single_doc_rationale_with_multi_anchor(
     """anchor が 2 doc 以上なのに rationale が 1 doc しか持たない場合、(anchor_docs, rationale_docs) を返す。
     違反でなければ None。
 
-    traceability / multi_hop / multi_doc_reference 等の「異 doc 跨ぎ」を意図して
+    multi_hop / multi_doc_reference 等の「異 doc 跨ぎ」を意図して
     sampling が 2 doc 渡したのに、生成 LLM が「1 doc で書ける」と判断して片方を
     捨てているケースを検出する。
     """
@@ -876,7 +637,7 @@ def detect_place_finding_question(question: str) -> list[str]:
     """質問文に「条文の所在だけを問う」表現が含まれるなら、その表現を返す。
 
     「どの条文の規定に適合すればよいか」「第何条か」のような場所当ては、
-    KG-RAG の評価では内容理解を測れないので落としたい。
+    RAG の評価では内容理解を測れないので落としたい。
     一方「どの試験」「どの基準」「どの規定 (内容)」のような中身を問う表現は
     場所当てではないので、ここでは弾かない。
     """

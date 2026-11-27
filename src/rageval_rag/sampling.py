@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import random
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Protocol
 
@@ -173,8 +173,7 @@ def apply_standard_prefixes(path: Optional[Path]) -> tuple[str, ...]:
 # 「ボイラー則第百一条第二号ロ」のように、文書名の直後に来る条番号を拾う。
 # コーパスは漢数字 (02_boiler_anzen) と全角算用数字 (09_kagi) が混在する。
 # 「第56条」が「第56条の6の2」(枝番条文 = 別の条) に部分一致しないよう、
-# 直後に「の+数字」が続く場合は不一致とする (2026-08-03: kg_missing 供給の
-# 偽参照を Qwen 判定が発見したことで発覚)。
+# 直後に「の+数字」が続く場合は不一致とする (2026-08-03: 偽参照の発見で発覚)。
 _ARTICLE_AFTER_ALIAS_RE = re.compile(
     r"第([0-9０-９一二三四五六七八九十百千]+)条(?!の[0-9０-９一二三四五六七八九十])")
 _KANJI_DIGITS = {"〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
@@ -350,39 +349,9 @@ class CrossDocPolicy:
         best = max(target_chunks, key=similarity)
         return best if similarity(best) >= sim_floor else None
 
-    def describe_join(self, a: Chunk, b: Chunk) -> Optional[str]:
-        """異文書対の接続根拠を、生成プロンプトに渡せる一文で返す。
-
-        join_ok と同じ判定を「どの規則で成立したか」まで含めて言語化する。
-        成立しない対 (または同一文書) は None。
-        """
-        if a.doc_id == b.doc_id:
-            return None
-        if frozenset((a.chunk_id, b.chunk_id)) in self.allowed_chunk_pairs:
-            return "検証済みエッジ台帳に登録された対 (実在する参照関係を人手で確認済み)"
-        a_glob, b_glob = _global_refs(a.references), _global_refs(b.references)
-        shared = a_glob & b_glob
-        if not shared:
-            shared = {r for r in a_glob if r in b.text} | {r for r in b_glob if r in a.text}
-        if shared:
-            return f"両チャンクが同じ規格 {'、'.join(sorted(shared))} を参照している"
-        same_ns = self._ns_compatible(a, b)
-        for src, dst in ((a, b), (b, a)):
-            for alias in self.doc_aliases.get(dst.doc_id, []):
-                if not alias or alias not in src.text:
-                    continue
-                if not (same_ns or self._alias_unique(alias)):
-                    continue
-                n = self.named_reference(src, dst.doc_id)
-                if n is not None:
-                    return (f"一方の本文が『{alias}第{n}条』と名指しし、"
-                            f"もう一方がその条文そのもの")
-                return f"一方の本文が文書『{alias}』(もう一方のチャンクの文書) を名指しして参照している"
-        return None
-
     # 異文書対を作れるチャンクの索引 (index_cross_capable が構築)。
     # 一様ランダム抽選だと台帳対・明示参照チャンクがほぼ引かれず、
-    # 本丸 (文書跨ぎ) の供給が偶然任せになるため、抽選側が優先に使う。
+    # 文書跨ぎの素材の供給が偶然任せになるため、抽選側が優先に使う。
     cross_capable_chunk_ids: set = field(default_factory=set)
 
     def index_cross_capable(self, chunks: list[Chunk]) -> None:
@@ -445,8 +414,8 @@ def load_cross_doc_policy(
       (各行 {"anchors": [{"chunk_id": ...}, ...]})。anchors 内の全2点組を許可対に登録。
     - aliases_path: {"doc_id": ["名称", "略称", ...]} の JSON。無ければ空。
     """
-    # 台帳が見つからないと規則が空になり、異文書対が「成立しない」側へ静かに倒れる
-    # (kg_decoy はラベルの意味が反転する)。無警告で空にしない (2026-08-08 監査 rank 30)。
+    # 台帳が見つからないと規則が空になり、異文書対が「成立しない」側へ静かに倒れる。
+    # 無警告で空にしない (2026-08-08 監査 rank 30)。
     for path, what in ((anchor_pairs_path, "解決済みエッジ台帳"),
                        (aliases_path, "文書別名台帳")):
         if path is not None and not Path(path).exists():
@@ -544,10 +513,6 @@ def _has_standards_ref(chunk: Chunk) -> bool:
     return any(_is_global_ref(r) for r in chunk.references)
 
 
-def _has_any_reference(chunk: Chunk) -> bool:
-    return bool(chunk.references)
-
-
 def _has_numeric_calc(chunk: Chunk) -> bool:
     # Need at least 2 numbers AND a comparator/operator hint for quantitative
     nums = _NUMERIC_RE.findall(chunk.text)
@@ -605,14 +570,6 @@ ASPECT_COMPATIBILITY: dict[str, Callable[[Chunk], bool]] = {
     "insufficient_evidence":    _always,           # LLM crafts unanswerable question
     "contradictory_evidence":   _always,
     "fragmented_chunk":         _always,
-    # --- kg_poc 専用キー ---
-    "reference_follow":         _has_any_reference,
-    # single_fact は1チャンクで完結する型なので素材を絞らない。
-    # 2026-08-08 監査 rank 25: 既存観点 "quantitative_calc" を流用していたため
-    # 互換述語 _has_numeric_calc が掛かり、アンカーが「数値2個以上+比較語」を含む
-    # チャンクだけに縮んでいた (実測 chunks_plant 3175→1407 / chunks_synth 330→59)。
-    # ASPECT_STRATEGIES には載せない = SingleChunk で1チャンクを引く。
-    "kg_single_fact":           _always,
 }
 
 
@@ -679,21 +636,21 @@ class SameDocRemote:
         return [anchor] + pool[: self.n - 1]
 
 
-# ---------------- Reference-following (for standards_reference / kg relation cells) ----------------
+# ---------------- Reference-following (for standards_reference) ----------------
 
 # 「第N条」「別表N」「附属書X」「第N章」は文書内で参照先を特定できる。
 # 「第N項」は多くの条に存在して曖昧 (自条の項を指すことが多い) なので劣後させる。
 _SPECIFIC_REF_RE = re.compile(r"第\d+条|別表|附属書|第\d+章")
 
 
-# 同一文書内で「遠隔参照」と認める位置差の既定値。ReferenceFollow.min_same_doc_gap が
-# この値の唯一の置き場で、生成側の早期棄却 (generate) と難易度判定
-# (compute_retrieval_difficulty / score_retrieval_level) はここから引く。
+# 同一文書内で「遠隔参照」と認める位置差の既定値。難易度判定
+# (compute_retrieval_difficulty / score_retrieval_level) は remote_reference_gap()
+# から引き、実行時の値は set_min_same_doc_gap で動かす。
 # 2026-08-08 監査 rank 15: 同じ 10 が3箇所に別々の直値で入っており、片方だけ動かすと
-# 「素材選びは通したのに生成が黙って捨てる」「生成は通すのに remote_reference=False で
-# 出荷される」というラベルと実体の食い違いが静かに起きていた。チャンク粒度の違う
-# コーパスでは位置差の意味自体が変わるので、set_min_same_doc_gap で動かせるようにする。
+# ラベルと実体の食い違いが静かに起きていた。チャンク粒度の違うコーパスでは位置差の
+# 意味自体が変わるので、実行時に動かせるようにしてある。
 DEFAULT_MIN_SAME_DOC_GAP = 10
+_REMOTE_REFERENCE_GAP = DEFAULT_MIN_SAME_DOC_GAP
 
 
 @dataclass
@@ -701,20 +658,19 @@ class ReferenceFollow:
     n: int = 2
     # True なら特定性の高い参照 (条/別表/章) を優先し、無ければ全参照を使う
     prefer_specific: bool = False
-    # True なら異 doc の target だけを採用 (kg_poc の関係系セル用)。
+    # True なら異 doc の target だけを採用する。
     # 2026-06-17: 同 doc 内で参照番号がマッチすると、見かけ上 2 chunk だが
     # 実体は 1 doc の偽多 doc を量産していた。
     force_distinct_doc: bool = False
-    # 本丸のチャンク単位化 (2026-07-01) に伴う追加: 同 doc の target でも
-    # 位置がこの値以上離れていれば採用する。一文書コーパス (モデル就業規則)
-    # では文書間参照が存在しないため、遠隔チャンク間の条文参照が本丸素材になる。
-    # None なら従来どおり (force_distinct_doc に従う)。
+    # 同 doc の target でも位置がこの値以上離れていれば採用する (2026-07-01)。
+    # 一文書コーパスでは文書間参照が存在しないため、遠隔チャンク間の条文参照を
+    # 素材にする。None なら従来どおり (force_distinct_doc に従う)。
     min_same_doc_gap: Optional[int] = None
     # 名指しに条番号が無いとき、埋め込み類似で参照先チャンクを推測してよいか。
     # 既定 False。「類似＝関係」を相手文書の中に持ち込み直すだけで検証手段が無い。
     allow_similarity_fallback: bool = False
-    # 異文書跨ぎが本質の用途か (kg_poc の関係系セル)。generate の早期棄却は
-    # この宣言を読むだけにする — 集合を手で写すと戦略を足したとき二重管理になる。
+    # 異文書跨ぎが本質の用途か。generate の早期棄却はこの宣言を読むだけにする
+    # — 集合を手で写すと戦略を足したとき二重管理になる。
     requires_multi_doc: bool = False
 
     def _same_doc_ok(self, anchor: Chunk, c: Chunk) -> bool:
@@ -734,7 +690,7 @@ class ReferenceFollow:
             return [rng.choice(chunks)]
         # v3: 異文書対を作れるアンカー (台帳対・規格共有・明示参照) を優先抽選する。
         # 一様ランダムだと 3,000+ チャンク中の数十箇所がほぼ引かれず、
-        # 本丸 (文書跨ぎ) の供給が偶然任せになるため、7割の確率で優先枠から引く。
+        # 文書跨ぎの素材の供給が偶然任せになるため、7割の確率で優先枠から引く。
         capable_ids = CROSS_DOC_POLICY.cross_capable_chunk_ids
         capable = [c for c in anchors_with_refs if c.chunk_id in capable_ids]
         if capable and rng.random() < 0.7:
@@ -899,7 +855,7 @@ ASPECT_STRATEGIES: dict[str, Strategy] = {
     # synthesize a nonsense cross-domain question.
     # 2026-06-17: プラント技報 + 法令の 158 文書間で sim_floor=0.55 だと
     # ほぼ全試行が「異 doc ペア無し」で単一 doc にフォールバックし、
-    # traceability/multi_hop 系が偽の単一 doc 問いに化けていた。
+    # 多文書系の観点が偽の単一 doc 問いに化けていた。
     # 0.40 まで下げると話題関連性は維持しつつ異 doc ペアが安定して見つかる。
     # 2026-06-26: 0.40 は緩すぎて「防毒呼吸具 × 液化ガス容器」のような
     # 無関係ドメインのペアを採り、Gemma が経歴ピボット (Xの経験者がYに従事…)
@@ -918,15 +874,6 @@ ASPECT_STRATEGIES: dict[str, Strategy] = {
         n=2, force_distinct_doc=False, sim_floor=0.5,
         require_article_overlap=True, exclude_list_chunks=True,
         requires_multi_doc=True,
-    ),
-    # kg_poc の関係系セル用: 実在する参照 (第N条→本文/別表) で繋がった2チャンク。
-    # 埋め込み類似ペアは「似ているが関係が無い」問いを量産して判定で落ちるため、
-    # 関係を問う組では参照辿りを使う。
-    # min_same_doc_gap: 本丸のチャンク単位化に伴い、同一文書内でも位置が既定値
-    # 以上離れた遠隔参照ペアを許可 (一文書コーパスの条文参照が本丸素材になる)。
-    "reference_follow":         ReferenceFollow(
-        n=2, prefer_specific=True, force_distinct_doc=True,
-        min_same_doc_gap=DEFAULT_MIN_SAME_DOC_GAP, requires_multi_doc=True,
     ),
 }
 
@@ -952,26 +899,20 @@ def same_doc_gap_for(aspect: str) -> Optional[int]:
 
 
 def remote_reference_gap() -> int:
-    """難易度判定が「遠隔参照級」と数える位置差。素材選びと同じ値を使う。
-
-    素材側 (ReferenceFollow.min_same_doc_gap) と別値になると、素材として通した対が
-    remote_reference=False のまま出荷される (ラベルと実体の食い違い)。
-    """
-    gap = same_doc_gap_for("reference_follow")
-    return DEFAULT_MIN_SAME_DOC_GAP if gap is None else gap
+    """難易度判定が「遠隔参照級」と数える位置差 (set_min_same_doc_gap で動かす)。"""
+    return _REMOTE_REFERENCE_GAP
 
 
 def set_min_same_doc_gap(gap: int) -> int:
-    """同一文書内の遠隔参照とみなす位置差を差し替える (素材選び・難易度判定に同時に効く)。
+    """同一文書内の遠隔参照とみなす位置差を差し替える (難易度判定に効く)。
 
     チャンク粒度の違うコーパスでは位置差の意味自体が変わるので、実行時に動かせる
     ようにしておく。戻り値は採用した値 (呼び出し側でログに出すこと)。
     """
+    global _REMOTE_REFERENCE_GAP
     if gap < 1:
         raise ValueError(f"min_same_doc_gap は 1 以上 (指定値: {gap})")
-    strat = ASPECT_STRATEGIES.get("reference_follow")
-    if strat is not None:
-        ASPECT_STRATEGIES["reference_follow"] = replace(strat, min_same_doc_gap=gap)
+    _REMOTE_REFERENCE_GAP = gap
     return gap
 
 

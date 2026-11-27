@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 
 import numpy as np
+import pytest
 
 from rageval_rag.sampling import (
     AnchorSampler,
@@ -240,7 +241,7 @@ def test_multi_doc_by_embedding_no_samedoc_fallback_when_distinct_required():
     """Regression (2026-06-17): force_distinct_doc=True で異 doc partner が見つからない
     とき、同 doc から 2 個目を水増ししない。これをやると anchor 2 個・doc 1 個の
     「2 chunk だが 1 doc」になり、上位 (generate.py) の early-skip が機能せず
-    偽 traceability が量産される。"""
+    偽の多文書問題が量産される。"""
     chunks = [
         _ch("d1", 0, text="anchor"),
         _ch("d1", 1, text="d1 別チャンク (高類似だが同 doc)"),
@@ -422,7 +423,7 @@ def test_reference_follow_allows_global_standard_cross_doc(monkeypatch):
 
 
 def test_reference_follow_same_doc_bare_number_still_works(monkeypatch):
-    """同一文書内なら裸の条番号で辿ってよい (本丸の遠隔参照)。"""
+    """同一文書内なら裸の条番号で辿ってよい (同一文書の遠隔参照)。"""
     import rageval_rag.sampling as sampling
     monkeypatch.setattr(sampling, "CROSS_DOC_POLICY", sampling.CrossDocPolicy())
     a = _ch("law_a", 0, text="第100条の規定を準用する", refs=["第100条"])
@@ -654,37 +655,33 @@ def test_sync_retrieval_difficulty_normalizes_doc_id():
 
 # ---------------- 2026-08-08 監査 rank 15: 同一文書内の位置差の正本 ----------------
 
-def test_remote_reference_gap_follows_reference_follow_strategy():
-    """難易度判定の遠隔閾値が ReferenceFollow.min_same_doc_gap と同じ出所であること。
+def test_remote_reference_gap_defaults_to_one_constant():
+    """難易度判定の遠隔閾値は DEFAULT_MIN_SAME_DOC_GAP が既定 (直値を散らさない)。
 
     回帰: 生成本体・戦略表・難易度判定の3箇所に別々の直値 10 があり、片方だけ
-    動かすと「素材は通したのに remote_reference=False で出荷」が静かに起きていた。
+    動かすとラベルと実体の食い違いが静かに起きていた。
     """
     import rageval_rag.sampling as sampling
-    assert sampling.remote_reference_gap() == sampling.same_doc_gap_for("reference_follow")
+    assert sampling.remote_reference_gap() == sampling.DEFAULT_MIN_SAME_DOC_GAP
     assert sampling.same_doc_gap_for("standards_reference") is None  # 同一文書の遠隔対は認めない
 
 
-def test_set_min_same_doc_gap_moves_material_and_difficulty_together():
-    """位置差を差し替えると、素材選び・難易度判定の両方が同時に動くこと。"""
+def test_set_min_same_doc_gap_moves_difficulty():
+    """位置差を差し替えると、難易度判定 (検索難易度と remote_reference) が動くこと。"""
     import rageval_rag.sampling as sampling
     from rageval_rag.sampling import compute_retrieval_difficulty, score_retrieval_level
     original = sampling.remote_reference_gap()
     anchors = [_ch("d1", 0, text="第9条を準用する", refs=["第9条"]), _ch("d1", 5, text="第9条 …")]
     try:
-        # 既定 (10) では位置差 5 は遠隔ではない: 素材としても難易度としても不成立
+        # 既定 (10) では位置差 5 は遠隔ではない
         assert score_retrieval_level(anchors) == "Medium"
         assert compute_retrieval_difficulty(anchors).remote_reference is False
-        assert ReferenceFollow(min_same_doc_gap=sampling.same_doc_gap_for("reference_follow")) \
-            ._same_doc_ok(anchors[0], anchors[1]) is False
-        sampling.set_min_same_doc_gap(4)
-        assert sampling.same_doc_gap_for("reference_follow") == 4
+        assert sampling.set_min_same_doc_gap(4) == 4
+        assert sampling.remote_reference_gap() == 4
         assert score_retrieval_level(anchors) == "Hard"
         assert compute_retrieval_difficulty(anchors).remote_reference is True
-        strat = sampling.ASPECT_STRATEGIES["reference_follow"]
-        assert strat._same_doc_ok(anchors[0], anchors[1]) is True
-        # 戦略の他の設定は失われない
-        assert strat.prefer_specific is True and strat.requires_multi_doc is True
+        with pytest.raises(ValueError):
+            sampling.set_min_same_doc_gap(0)
     finally:
         sampling.set_min_same_doc_gap(original)
 
@@ -695,7 +692,7 @@ def test_multi_doc_required_aspects_derived_from_strategies():
     """異文書跨ぎ必須の素材キーが戦略表の宣言から導かれること (手書き集合の廃止)。"""
     import rageval_rag.sampling as sampling
     assert sampling.multi_doc_required_aspects() == {
-        "multi_source_integration", "multi_doc_reference", "multi_hop", "reference_follow",
+        "multi_source_integration", "multi_doc_reference", "multi_hop",
     }
 
 
@@ -706,28 +703,6 @@ def test_multi_doc_required_aspects_picks_up_new_strategy(monkeypatch):
     table["新戦略"] = MultiDocByEmbedding(n=2, force_distinct_doc=True, requires_multi_doc=True)
     monkeypatch.setattr(sampling, "ASPECT_STRATEGIES", table)
     assert "新戦略" in sampling.multi_doc_required_aspects()
-
-
-# ---------------- 2026-08-08 監査 rank 25: single_fact の素材キー ----------------
-
-def test_kg_single_fact_key_registered_and_unfiltered():
-    """single_fact 用の素材キーが登録され、数量系チャンクへ絞られないこと。
-
-    回帰: 既存観点 "quantitative_calc" の流用で互換述語 _has_numeric_calc が掛かり、
-    アンカーが「数値2個以上+比較語」を含むチャンクだけに縮んでいた。
-    """
-    from rageval_rag.sampling import ASPECT_COMPATIBILITY, ASPECT_STRATEGIES, find_compatible_chunks
-    chunks = [
-        _ch("d", 0, text="点検は毎日行う。"),                    # 数値なし
-        _ch("d", 1, text="厚さは 3mm 以上 5mm 以下とする。"),     # 数量系
-    ]
-    assert "kg_single_fact" in ASPECT_COMPATIBILITY          # 既定 _always への素通りに頼らない
-    assert "kg_single_fact" not in ASPECT_STRATEGIES         # 1チャンクで完結する型
-    assert len(find_compatible_chunks("kg_single_fact", chunks)) == 2
-    assert len(find_compatible_chunks("quantitative_calc", chunks)) == 1  # 旧キーは絞る
-    sampler = AnchorSampler(chunks, embeddings=None)
-    out = sampler.select("kg_single_fact", random.Random(0))
-    assert out is not None and len(out) == 1
 
 
 # ---------------- 2026-08-08 監査 rank 27: 規格団体の接頭辞は1定義 ----------------
@@ -806,7 +781,7 @@ def test_load_cross_doc_policy_warns_on_missing_ledger(tmp_path, capsys):
 
 def test_article_match_rejects_branch_numbered_articles():
     """回帰: 「第56条」が「第56条の6の2」(別の条) に部分一致しないこと。
-    kg_missing 供給の偽参照 (2026-08-03 発覚) の再発防止。"""
+    偽参照 (2026-08-03 発覚) の再発防止。"""
     from rageval_rag.sampling import article_number, _ARTICLE_AFTER_ALIAS_RE
     assert _ARTICLE_AFTER_ALIAS_RE.search("第五十六条の六の二第一項") is None
     assert _ARTICLE_AFTER_ALIAS_RE.search("第五十六条に基づき") is not None

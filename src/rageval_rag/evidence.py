@@ -110,14 +110,7 @@ def normalize_numbers(s: str) -> str:
 NUMERAL_CHARS = "0-9０-９〇一二三四五六七八九十百千"
 
 
-# ---------------- 根拠構造の判別 (chained / parallel) ----------------
-# leave-one-out は「全根拠が必要」を証明するが「連鎖」は証明しない。
-# 独立2問を「また」で束ねた問いも、両方の根拠が要るので LOO を通ってしまう。
-# ここでは回答の固有値 (条番号・様式番号・数値+単位) が根拠のどこに載っているかで
-#   chained  : 固有値が1つの根拠単位に集中 = 他の根拠は「見つけるため」に必要
-#   parallel : 固有値が複数の根拠単位に分散 = 実体は束ね問い
-# を機械判別する。
-
+# ---------------- 文書ローカルな番号トークン ----------------
 # 文書ローカルな番号トークン (第N条・様式第N・別表第N) の唯一の定義。
 # **normalize_numbers を通した表記に当てる**前提なので算用数字だけで書く。
 # 2026-08-08: filter が独自の正規化 (NFKC + 空白除去のみ) と独自の番号正規表現で
@@ -129,72 +122,6 @@ LOCAL_NUMBER_TOKEN_PATTERNS = [
     r"別表第?\d+",
 ]
 LOCAL_NUMBER_TOKEN_RE = re.compile("|".join(f"(?:{p})" for p in LOCAL_NUMBER_TOKEN_PATTERNS))
-
-_SALIENT_TOKEN_RES = [re.compile(p) for p in LOCAL_NUMBER_TOKEN_PATTERNS] + [
-    # 数値+単位。単位を伴わない裸の数値は誤検出が多いので拾わない
-    re.compile(r"\d+(?:\.\d+)?(?:年|か月|箇月|日|時間|分|回|件|人|号|倍|%|"
-               r"mm|cm|m|MPa|kPa|Pa|kW|MW|kg|t|L|V|A|℃|度)"),
-]
-
-
-@dataclass
-class EvidenceStructure:
-    """回答の固有値と根拠単位の対応。"""
-    label: str                                   # chained / parallel / unverifiable
-    covering_unit: Optional[str] = None          # chained のとき固有値を全て含む単位
-    token_units: dict[str, list[str]] = field(default_factory=dict)
-
-
-def salient_tokens(answer: str) -> list[str]:
-    """回答から固有値 (条番号・様式番号・数値+単位) を取り出す (正規化表記)。"""
-    text = normalize_numbers(answer)
-    out: list[str] = []
-    for pat in _SALIENT_TOKEN_RES:
-        for m in pat.finditer(text):
-            if m.group(0) not in out:
-                out.append(m.group(0))
-    return out
-
-
-def classify_evidence_structure(qa) -> EvidenceStructure:
-    """回答の固有値が根拠のどの単位に載っているかで chained / parallel を判別する。
-
-    単位は chunk_id、無ければ引用1件を1単位 (`doc_id#i`) とする。
-    doc_id で潰すと、同一文書の別チャンクから引いた束ね問い
-    (実例: auto_f9e3662a) が1単位に合流して「集中」に見えてしまう。
-    固有値がどの根拠にも見つからない場合や、回答に固有値が無い場合は
-    unverifiable (判定不能) とし、棄却判断には使わない。
-    """
-    rationales = list(getattr(qa, "rationale", []) or [])
-    tokens = salient_tokens(getattr(qa, "answer", "") or "")
-    if not tokens or not rationales:
-        return EvidenceStructure(label="unverifiable")
-
-    unit_texts: dict[str, str] = {}
-    for i, r in enumerate(rationales):
-        if isinstance(r, dict):
-            chunk_id, doc_id = r.get("chunk_id"), r.get("doc_id")
-            text = r.get("text")
-        else:
-            chunk_id, doc_id = getattr(r, "chunk_id", None), getattr(r, "doc_id", "")
-            text = getattr(r, "text", None)
-        unit = chunk_id or f"{normalize_doc_id(doc_id or '')}#{i}"
-        unit_texts[unit] = unit_texts.get(unit, "") + "\n" + (text or "")
-
-    token_units: dict[str, list[str]] = {}
-    for tok in tokens:
-        hits = [u for u, t in unit_texts.items() if tok in normalize_numbers(t)]
-        if hits:
-            token_units[tok] = hits
-    if not token_units:
-        return EvidenceStructure(label="unverifiable")
-
-    # どれか1つの単位が、見つかった固有値を全て含むなら「集中」= chained
-    for unit in unit_texts:
-        if all(unit in hits for hits in token_units.values()):
-            return EvidenceStructure(label="chained", covering_unit=unit,
-                                     token_units=token_units)
-    return EvidenceStructure(label="parallel", token_units=token_units)
 
 
 def normalize_doc_id(raw: str) -> str:

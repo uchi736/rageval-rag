@@ -308,34 +308,12 @@ def score_qa(
 
 # ---------- duplicate detection ----------
 
-def _term_base_qa_id(qa: QAItem) -> str:
-    """表記違いの複製 (設計書6章) なら元の問いの qa_id、複製でなければ空文字。"""
-    sub = qa.kg_path.term_substitution if qa.kg_path is not None else {}
-    return (sub or {}).get("base_qa_id") or ""
-
-
-def _is_term_pair(a: QAItem, b: QAItem) -> bool:
-    """a と b が base_qa_id で結ばれた対の相手か (元の問いと複製、または同じ元の複製どうし)。
-
-    どちらも複製でない問いは、qa_id が同じでも対とみなさない (同じ質問・同じ根拠の
-    重複はこれまでどおり重複判定で落とす)。
-    """
-    base_a, base_b = _term_base_qa_id(a), _term_base_qa_id(b)
-    if not base_a and not base_b:
-        return False
-    return (base_a or a.qa_id) == (base_b or b.qa_id)
-
-
 def _compute_uniqueness(qas: list[QAItem]) -> Optional[list[float]]:
     """バッチ内の他 QA との最大コサイン類似度 (0..1) を返す。
 
     埋め込みが使えなかった場合は **None** を返す (「全件ユニーク」ではない)。
     以前は失敗時に 0.0 を返しており、uniqueness=1.0 として重複判定が全件
     素通りしていた。呼び出し側は None を「未実施」として扱うこと。
-
-    表記違いの対 (base_qa_id で結ばれた元の問いと複製) は、相手との類似度を最大値の
-    計算から外す (2026-11-13, 設計書6章)。始点の語を1つ置き換えただけの対は余弦 0.92 を
-    ほぼ確実に超え、外さないと対の両方が重複として落ちる。対でない問いとの比較は従来どおり。
     """
     try:
         import numpy as np  # type: ignore
@@ -358,12 +336,6 @@ def _compute_uniqueness(qas: list[QAItem]) -> Optional[list[float]]:
     emb = emb / norms
     sim = emb @ emb.T
     np.fill_diagonal(sim, 0.0)
-    variant_rows = [i for i, qa in enumerate(qas) if _term_base_qa_id(qa)]
-    for i in variant_rows:
-        for j in range(len(qas)):
-            if i != j and _is_term_pair(qas[i], qas[j]):
-                sim[i, j] = 0.0
-                sim[j, i] = 0.0
     return sim.max(axis=1).tolist()
 
 
@@ -484,32 +456,24 @@ def filter_batch(
         fs = qa.filter_scores
         rv = qa.rag_verification
         reasons: list[str] = []
-        # decoy (棄権が正解) は answerability / leakage の観点が構造的に噛み合わない:
-        # 「この根拠から答えられるか」→ 答えられない、が正解なので低スコアが正しく、
-        # 落とすと系統ごと消える (2026-08-03 実測)。uniqueness と rationale_grounded
-        # (引用の逐語性) だけで見る。
-        is_decoy = (qa.kg_path is not None
-                    and getattr(qa.kg_path, "source", "") == "kg_decoy")
         # 判定できなかったものは「合格」ではない。必須スコアが欠けていたら落とす。
         # (以前は None が閾値比較を素通りし、judge 障害時に未判定の QA が
         #  そのまま通過していた)
         missing_scores = [
             name for name, val in (
-                ("answerability", "skip" if is_decoy else fs.answerability),
-                ("grounding", "skip" if is_decoy else fs.grounding),
-                ("leakage", fs.leakage if (require_leakage_pass and not is_decoy) else "skip"),
+                ("answerability", fs.answerability),
+                ("grounding", fs.grounding),
+                ("leakage", fs.leakage if require_leakage_pass else "skip"),
             ) if val is None
         ]
         if missing_scores:
             reasons.append(f"unevaluated: {'/'.join(missing_scores)} が未判定 "
                            f"(judge 失敗: {judge_failures.get(qa.qa_id, [])})")
-        if (not is_decoy and fs.answerability is not None
-                and fs.answerability < answerability_min):
+        if fs.answerability is not None and fs.answerability < answerability_min:
             reasons.append(f"answerability={fs.answerability}")
-        if require_leakage_pass and not is_decoy and fs.leakage == "fail":
+        if require_leakage_pass and fs.leakage == "fail":
             reasons.append("leakage=fail")
-        if (not is_decoy and fs.grounding is not None
-                and fs.grounding < grounding_min):
+        if fs.grounding is not None and fs.grounding < grounding_min:
             reasons.append(f"grounding={fs.grounding}")
         if fs.uniqueness is not None and fs.uniqueness < (1.0 - uniqueness_max):
             reasons.append(f"uniqueness={fs.uniqueness:.3f}")

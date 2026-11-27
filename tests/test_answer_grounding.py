@@ -109,7 +109,7 @@ def test_is_all_docs_required_only_when_no_doc_is_sufficient():
     )) is False
 
 
-# ---------- チャンク単位 leave-one-out (2026-07-01 本丸のチャンク単位化) ----------
+# ---------- チャンク単位 leave-one-out (2026-07-01) ----------
 
 def test_grounding_uses_chunk_id_as_unit_when_present():
     """同一 doc_id でも chunk_id が異なれば 2 単位として leave-one-out する。"""
@@ -174,80 +174,49 @@ def test_grounding_batch_writes_grounded_jsonl(tmp_path):
     assert data["answer_grounding"]["per_doc_sufficient"] == {"d1": False, "d2": True}
 
 
-# ---------------- v3: 降格処理 ----------------
+def test_grounding_batch_sync_difficulty_recomputes_flags(tmp_path):
+    """sync_difficulty=True (pipeline の既定) なら、根拠の実態から multi_doc /
+    multi_chunk を計算し直す。既定 (False) では書き換えない。"""
+    def _write(qa) -> Path:
+        path = tmp_path / "in.jsonl"
+        path.write_text(qa.model_dump_json() + "\n", encoding="utf-8")
+        return path
 
-def _qa_for_demote(qt="multi_hop", per_doc=None):
-    from datetime import datetime
-    from rageval_rag.schema import (
-        AnswerGrounding, Explainability, GenerationInfo, QAItem, Rationale,
-        ReasoningComplexity, RetrievalDifficulty, SourceStructure,
-    )
-    qa = QAItem(
-        qa_id="qa_d", question="q?", answer="a",
-        rationale=[Rationale(doc_id="d1", page=None, text="t1"),
-                   Rationale(doc_id="d2", page=None, text="t2")],
-        category=[], aspect=[], kg_query_type=qt, kg_novelty="unknown_relation",
-        reasoning_complexity=ReasoningComplexity(), retrieval_difficulty=RetrievalDifficulty(),
-        source_structure=SourceStructure(),
-        explainability=Explainability(evidence_strictness="hier-ref"),
-        retrieval_level="Hard", answer_level="Medium", difficulty_rationale="元の根拠",
-        generation=GenerationInfo(model="m", prompt_version="v", generated_at=datetime.now()),
-    )
-    if per_doc is not None:
-        qa.answer_grounding = AnswerGrounding(
-            per_doc_sufficient=per_doc, judge_model="j", judge_raw="", verified_at=datetime.now())
-    return qa
+    prompt_path = tmp_path / "prompt.md"
+    prompt_path.write_text("## [GROUND_CHECK]\n{question}{answer}{hidden_doc_id}\n",
+                           encoding="utf-8")
 
+    def single_doc_qa():
+        qa = _make_qa([{"doc_id": "d1", "chunk_id": "d1__c0001", "text": "本文 A"}])
+        qa.retrieval_difficulty.multi_doc = True      # 生成時のラベルが実態 (単一) と食い違う
+        qa.retrieval_difficulty.multi_chunk = True
+        return qa
 
-def test_demote_when_not_all_required():
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(per_doc={"d1": True, "d2": False})  # d1 は伏せても答えが決まる
-    assert demote_if_not_required(qa) is True
-    assert qa.kg_query_type == "single_fact"
-    assert "降格" in qa.difficulty_rationale and "multi_hop" in qa.difficulty_rationale
+    out = grounding_batch(_write(single_doc_qa()), judge_model="m",
+                          prompt_path=prompt_path, llm=_MockJudge({}))
+    rd = json.loads(out.read_text(encoding="utf-8"))["retrieval_difficulty"]
+    assert (rd["multi_doc"], rd["multi_chunk"]) == (True, True)
 
-
-def test_no_demote_when_all_required():
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(per_doc={"d1": False, "d2": False})
-    assert demote_if_not_required(qa) is False
-    assert qa.kg_query_type == "multi_hop"
+    out = grounding_batch(_write(single_doc_qa()), judge_model="m",
+                          prompt_path=prompt_path, llm=_MockJudge({}), sync_difficulty=True)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert (data["retrieval_difficulty"]["multi_doc"],
+            data["retrieval_difficulty"]["multi_chunk"]) == (False, False)
+    # 根拠単位が1つなら leave-one-out は掛けず、その単位を必須として記録する
+    assert data["answer_grounding"]["per_doc_sufficient"] == {"d1__c0001": False}
 
 
-def test_no_demote_for_single_fact_or_missing():
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(qt="single_fact", per_doc={"d1": True, "d2": True})
-    assert demote_if_not_required(qa) is False
-    qa2 = _qa_for_demote(per_doc=None)
-    assert demote_if_not_required(qa2) is False
+# ---------------- 判定失敗の分離 ----------------
 
+def _two_doc_qa():
+    return _make_qa([{"doc_id": "d1", "text": "t1"}, {"doc_id": "d2", "text": "t2"}],
+                    question="q?", answer="a")
 
-def test_demote_single_unit_multi_hop():
-    from rageval_rag.answer_grounding import demote_single_unit
-    from rageval_rag.schema import Rationale
-    qa = _qa_for_demote(per_doc=None)
-    qa.rationale = [Rationale(doc_id="d1", page=None, text="t1")]  # 1単位
-    assert demote_single_unit(qa) is True
-    assert qa.kg_query_type == "single_fact"
-    assert "矛盾" in qa.difficulty_rationale
-
-
-def test_demote_single_unit_skips_two_units_and_single_fact():
-    from rageval_rag.answer_grounding import demote_single_unit
-    qa = _qa_for_demote(per_doc=None)  # d1/d2 の2単位
-    assert demote_single_unit(qa) is False
-    qa2 = _qa_for_demote(qt="single_fact", per_doc=None)
-    qa2.rationale = qa2.rationale[:1]
-    assert demote_single_unit(qa2) is False
-
-
-# ---------------- v3: 判定失敗の分離と降格粒度 ----------------
 
 def test_judge_failure_is_not_counted_as_required():
-    """judge が落ちた単位は errors に入り、本丸 (全根拠必須) と認めない。"""
-    from rageval_rag.answer_grounding import grounding_for_qa, is_all_docs_required
+    """judge が落ちた単位は errors に入り、全根拠必須と認めない。"""
     from rageval_rag.llm import LLMError
-    qa = _qa_for_demote(per_doc=None)
+    qa = _two_doc_qa()
 
     def judge_down(**kwargs):
         raise LLMError("judge down")
@@ -260,32 +229,10 @@ def test_judge_failure_is_not_counted_as_required():
     assert is_all_docs_required(ag) is False
 
 
-def test_no_demote_when_two_units_still_required():
-    """3根拠中1つが冗長でも、残り2つが必須ならマルチホップのまま。"""
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(per_doc={"d1": True, "d2": False, "d3": False})
-    assert demote_if_not_required(qa) is False
-    assert qa.kg_query_type == "multi_hop"
-
-
-def test_demote_when_only_one_unit_required():
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(per_doc={"d1": True, "d2": False})
-    assert demote_if_not_required(qa) is True
-    assert qa.kg_query_type == "single_fact"
-
-
-def test_no_demote_when_grounding_had_errors():
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(per_doc={"d1": True, "d2": False})
-    qa.answer_grounding.errors = ["d3"]
-    assert demote_if_not_required(qa) is False
-
-
 def test_sync_retrieval_difficulty_recomputes_flags():
     from rageval_rag.answer_grounding import sync_retrieval_difficulty
     from rageval_rag.schema import Rationale
-    qa = _qa_for_demote(per_doc=None)
+    qa = _two_doc_qa()
     qa.retrieval_difficulty.multi_doc = True
     qa.retrieval_difficulty.multi_chunk = True
     qa.rationale = [Rationale(doc_id="d1", page=None, text="t")]  # 実態は単一
@@ -294,106 +241,43 @@ def test_sync_retrieval_difficulty_recomputes_flags():
     assert qa.retrieval_difficulty.multi_chunk is False
 
 
-def test_demote_single_unit_skips_kg_path_items():
-    """回帰: 除外条項1チャンクが正規の形である negation (kg_path 付き) を
-    「根拠単位が1つ」規則で降格しないこと (2026-08-04 の誤変換事故)。"""
-    from datetime import datetime
-    from rageval_rag.answer_grounding import demote_single_unit
-    from rageval_rag.schema import KGPathProvenance, QAItem, Rationale
-    qa = QAItem(
-        qa_id="n", question="Q?", answer="適用されません。",
-        rationale=[Rationale(doc_id="a", chunk_id="a__c0001", page=None, text="適用しない")],
-        reasoning_complexity={}, retrieval_difficulty={}, source_structure={},
-        explainability={"evidence_strictness": "multi-ref"},
-        retrieval_level="Hard", answer_level="Medium", difficulty_rationale="",
-        kg_query_type="negation_exhaustive",
-        kg_path=KGPathProvenance(snapshot_id="s", path_text="p", edges=[],
-                                 verifier_model="j", verified_at=datetime.now(),
-                                 shape="exclusion"),
-        generation={"model": "m", "prompt_version": "v",
-                    "generated_at": datetime.now().isoformat()},
-    )
-    assert demote_single_unit(qa) is False
-    assert qa.kg_query_type == "negation_exhaustive"
+# ---------------- 根拠チャンクの特定 (pipeline の answer-grounding の前処理) ----------------
 
+def test_fill_chunk_ids_batch_lets_leave_one_out_work_per_chunk(tmp_path):
+    """同一文書の2チャンクから引いた根拠は、chunk_id を補完すると別々の判定単位になる。
 
-# ---------------- LOO 降格の可否を型別表から引く (2026-08-08, 監査 rank 24) ----------------
-
-def _kg_path_qa(qt="multi_hop", per_doc=None):
-    """kg_path 付き (= KG 経路由来) の QA。LOO では型を動かしてはいけない側。"""
-    from datetime import datetime
-    from rageval_rag.schema import KGPathProvenance
-    qa = _qa_for_demote(qt=qt, per_doc=per_doc)
-    qa.kg_path = KGPathProvenance(
-        snapshot_id="s", path_text="p", edges=[], verifier_model="j",
-        verified_at=datetime.now(), shape="chain",
-    )
-    return qa
-
-
-def test_loo_demotable_table_covers_every_kg_query_type():
-    """型を足して LOO 列を書き忘れたら落ちる (手書きの第4の型リストへの逆戻り防止)。"""
-    from rageval_rag.answer_grounding import LOO_DEMOTABLE_BY_TYPE
-    from rageval_rag.tracks.kg_poc import ALL_KG_QUERY_TYPES
-    missing = [t for t in ALL_KG_QUERY_TYPES if t not in LOO_DEMOTABLE_BY_TYPE]
-    assert missing == [], f"LOO_DEMOTABLE_BY_TYPE に無い型: {missing}"
-    assert LOO_DEMOTABLE_BY_TYPE["single_fact"] is False   # 降格先そのもの
-
-
-def test_loo_demotion_policy_reads_the_table_not_a_hand_written_list():
-    from rageval_rag.answer_grounding import LOO_DEMOTABLE_BY_TYPE, loo_demotion_policy
-    for qt, demotable in LOO_DEMOTABLE_BY_TYPE.items():
-        assert loo_demotion_policy(_qa_for_demote(qt=qt)).allowed is demotable, qt
-
-
-def test_loo_table_keeps_audited_values_and_synth_only_types_are_not_demoted():
-    """降格できる型の表は 98a69b4 の監査時点の値を保つ。合成専用の2型は降格しない。
-
-    kg_path 付きの問いは型にかかわらず loo_demotion_policy が止めるので、この表が
-    効くのは kg_path の無い問い (generate 由来・手書き) だけ。設計書4章の LOO 列は
-    kg_path 付きの問いについての記述。
+    chunk_id が無いと doc 単位に潰れて単位が1つになり、leave-one-out が掛からない。
+    引用が見つからない根拠と、既に chunk_id がある根拠は書き換えない。
     """
-    from rageval_rag.answer_grounding import LOO_DEMOTABLE_BY_TYPE, loo_demotion_policy
-    assert {t for t, ok in LOO_DEMOTABLE_BY_TYPE.items() if ok} == {
-        "multi_hop", "aggregation", "traceability", "negation_exhaustive"}
-    assert loo_demotion_policy(_qa_for_demote(qt="aggregation")).allowed is True
-    for qt in ("set_difference", "versioning", "single_fact"):
-        assert loo_demotion_policy(_qa_for_demote(qt=qt)).allowed is False, qt
+    from rageval_rag.enrich import fill_chunk_ids_batch
 
+    chunks_dir = tmp_path / "chunks"
+    chunks_dir.mkdir()
+    rows = [
+        {"chunk_id": "doc__c0000", "doc_id": "doc", "page": None, "position": 0,
+         "text": "点検の記録は5年間保存しなければならない。", "section_path": [], "references": []},
+        {"chunk_id": "doc__c0007", "doc_id": "doc", "page": None, "position": 7,
+         "text": "点検記録は様式第6号による。", "section_path": [], "references": []},
+    ]
+    (chunks_dir / "doc.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
-def test_unregistered_query_type_is_not_demoted_and_reason_is_recorded():
-    """回帰: 表に無い型は黙って降格対象から漏れるのでなく、理由を記録して見送る。"""
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(per_doc={"d1": True, "d2": False})
-    qa.kg_query_type = "temporal"          # 将来足した型を模擬 (表には無い)
-    assert demote_if_not_required(qa) is False
-    assert qa.kg_query_type == "temporal"
-    assert "降格見送り" in qa.difficulty_rationale
-    assert "表に無い型" in qa.difficulty_rationale
+    qa = _make_qa([
+        {"doc_id": "doc", "text": "点検の記録は5年間保存しなければならない。"},
+        {"doc_id": "doc", "text": "点検記録は 様式第6号による。"},        # 空白の揺れは許す
+        {"doc_id": "doc", "text": "原文に無い引用"},
+        {"doc_id": "doc", "chunk_id": "doc__c9999", "text": "既に所在を持つ根拠"},
+    ])
+    assert {r.evidence_unit() for r in qa.rationale[:2]} == {"doc"}
+    in_path = tmp_path / "in.jsonl"
+    in_path.write_text(qa.model_dump_json() + "\n", encoding="utf-8")
 
-
-def test_kg_path_guard_records_why_demotion_was_skipped():
-    """kg_path 由来を降格しない判断 (既存の意図) を保ちつつ、理由を残すこと。"""
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _kg_path_qa(per_doc={"d1": True, "d2": False})
-    assert demote_if_not_required(qa) is False
-    assert qa.kg_query_type == "multi_hop"
-    assert "認定ゲート" in qa.difficulty_rationale
-
-
-def test_demotion_skip_note_is_not_appended_twice():
-    """再実行で同じ理由が積み上がらないこと (履歴欄が理由文で埋まる事故の防止)。"""
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _kg_path_qa(per_doc={"d1": True, "d2": False})
-    demote_if_not_required(qa)
-    once = qa.difficulty_rationale
-    demote_if_not_required(qa)
-    assert qa.difficulty_rationale == once
-
-
-def test_single_fact_skip_is_not_recorded():
-    """仕様どおり降格しない型 (single_fact) では履歴を汚さない。"""
-    from rageval_rag.answer_grounding import demote_if_not_required
-    qa = _qa_for_demote(qt="single_fact", per_doc={"d1": True, "d2": False})
-    assert demote_if_not_required(qa) is False
-    assert "降格見送り" not in qa.difficulty_rationale
+    out = fill_chunk_ids_batch(in_path, chunks_dir=chunks_dir)
+    assert out == in_path
+    from rageval_rag.schema import QAItem
+    filled = QAItem.model_validate_json(in_path.read_text(encoding="utf-8").strip())
+    assert [r.chunk_id for r in filled.rationale] == [
+        "doc__c0000", "doc__c0007", None, "doc__c9999",
+    ]
+    units = list(dict.fromkeys(r.evidence_unit() for r in filled.rationale[:2]))
+    assert units == ["doc__c0000", "doc__c0007"]

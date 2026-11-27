@@ -484,7 +484,7 @@ def _mk_qa_with_rationale(rationales):
         question="省令第63条に基づく書類はどの様式を使えばよいか。",
         answer="第63条の規定に基づく場合、様式第11を使用する。",
         rationale=[Rationale(doc_id=d, page=None, text=t) for d, t in rationales],
-        category=[], aspect=[], kg_query_type="traceability", kg_novelty="unknown_relation",
+        category=["Integration"], aspect=["multi_doc_reference"],
         reasoning_complexity=ReasoningComplexity(), retrieval_difficulty=RetrievalDifficulty(),
         source_structure=SourceStructure(),
         explainability=Explainability(evidence_strictness="hier-ref"),
@@ -748,109 +748,3 @@ def test_partial_judge_failure_also_drops(tmp_path: Path):
         judge_model="mock", llm=judge_grounding_down, compute_uniqueness=False,
     )
     assert [l for l in out_path.read_text(encoding="utf-8").splitlines() if l] == []
-
-
-def test_decoy_exempt_from_answerability_and_leakage():
-    """decoy (棄権が正解) は answerability/leakage で落とさない (2026-08-03)。
-
-    構造的に「答えられない」が正解なので、低 answerability は正しい状態。
-    filter_batch のふるい分け条件の分岐だけを検証する。"""
-    from datetime import datetime
-    from rageval_rag.schema import KGPathProvenance, QAItem, Rationale
-    qa = QAItem(
-        qa_id="d", question="Q?", answer="適用されません。根拠が確認できません。",
-        rationale=[Rationale(doc_id="a", chunk_id="a__c0001", page=None, text="t")],
-        reasoning_complexity={}, retrieval_difficulty={}, source_structure={},
-        explainability={"evidence_strictness": "multi-ref"},
-        retrieval_level="Hard", answer_level="Medium", difficulty_rationale="",
-        kg_novelty="unknown_relation", kg_query_type="negation_exhaustive",
-        kg_path=KGPathProvenance(
-            snapshot_id="s", path_text="p", edges=[], verifier_model="j",
-            verified_at=datetime.now(), source="kg_decoy"),
-        generation={"model": "m", "prompt_version": "v",
-                    "generated_at": datetime.now().isoformat()},
-    )
-    assert qa.kg_path.source == "kg_decoy"   # スキーマが系統を保持すること
-
-
-# ---------- 表記違いの対と重複判定 (設計書6章, 2026-11-13) ----------
-
-def _with_term_pair(qa: QAItem, base_qa_id: str = "") -> QAItem:
-    """kg_path を付け、base_qa_id があれば表記違いの複製として結ぶ。"""
-    from rageval_rag.schema import KGPathProvenance
-    sub = ({"canonical": "x", "used": "y", "base_qa_id": base_qa_id,
-            "base_novelty": "unknown_relation"} if base_qa_id else {})
-    qa.kg_path = KGPathProvenance(
-        snapshot_id="s", path_text="p", edges=[], verifier_model="j",
-        verified_at=datetime.now(), term_substitution=sub)
-    return qa
-
-
-def _fake_embed(vectors: dict[str, list[float]]):
-    def _embed(texts):
-        return [vectors[t] for t in texts]
-    return _embed
-
-
-def _pair_and_near_duplicates() -> tuple[list[QAItem], dict[str, list[float]]]:
-    """対 (base/variant) と、対でない近い問い2つ (dup1/dup2)。対どうしも近い。"""
-    qas = [
-        _with_term_pair(_make_qa("base", "ボイラー則の検査周期は？", "DC 24V")),
-        _with_term_pair(_make_qa("variant", "汽缶則の検査周期は？", "DC 24V"),
-                        base_qa_id="base"),
-        _make_qa("dup1", "定格電圧は？", "DC 24V"),
-        _make_qa("dup2", "定格電圧はいくつ？", "DC 24V"),
-    ]
-    vectors = {
-        "ボイラー則の検査周期は？": [1.0, 0.0, 0.0],
-        "汽缶則の検査周期は？": [0.99, 0.141, 0.0],      # 対の相手と余弦 ≈ 0.99
-        "定格電圧は？": [0.0, 0.0, 1.0],
-        "定格電圧はいくつ？": [0.0, 0.141, 0.99],       # 対でない相手と余弦 ≈ 0.99
-    }
-    return qas, vectors
-
-
-def test_uniqueness_excludes_term_pair_partner(monkeypatch):
-    import rageval_rag.llm as llm_mod
-    from rageval_rag.filter import DEFAULT_UNIQUENESS_MAX, _compute_uniqueness
-
-    qas, vectors = _pair_and_near_duplicates()
-    monkeypatch.setattr(llm_mod, "embed", _fake_embed(vectors))
-    sims = _compute_uniqueness(qas)
-    by_id = dict(zip((q.qa_id for q in qas), sims))
-    # 対の相手との類似度は最大値に入らない (他の問いとは離れているので低い)
-    assert by_id["base"] < DEFAULT_UNIQUENESS_MAX
-    assert by_id["variant"] < DEFAULT_UNIQUENESS_MAX
-    # 対でない近い問いは従来どおり重複
-    assert by_id["dup1"] > DEFAULT_UNIQUENESS_MAX
-    assert by_id["dup2"] > DEFAULT_UNIQUENESS_MAX
-
-
-def test_uniqueness_does_not_pair_plain_items_sharing_qa_id(monkeypatch):
-    """どちらも複製でない問いは、qa_id が同じでも対とみなさない (真の重複は落とす)。"""
-    import rageval_rag.llm as llm_mod
-    from rageval_rag.filter import DEFAULT_UNIQUENESS_MAX, _compute_uniqueness
-
-    qas = [_with_term_pair(_make_qa("same", "定格電圧は？", "A")),
-           _with_term_pair(_make_qa("same", "定格電圧はいくつ？", "A"))]
-    monkeypatch.setattr(llm_mod, "embed", _fake_embed({
-        "定格電圧は？": [1.0, 0.0], "定格電圧はいくつ？": [0.99, 0.141]}))
-    assert all(s > DEFAULT_UNIQUENESS_MAX for s in _compute_uniqueness(qas))
-
-
-def test_filter_batch_keeps_both_halves_of_term_pair(tmp_path: Path, monkeypatch):
-    import rageval_rag.llm as llm_mod
-
-    raw_path, chunks_dir = _one_qa_dir(tmp_path)
-    qas, vectors = _pair_and_near_duplicates()
-    raw_path.write_text("".join(q.model_dump_json() + "\n" for q in qas),
-                        encoding="utf-8")
-    monkeypatch.setattr(llm_mod, "embed", _fake_embed(vectors))
-
-    out_path = filter_batch(
-        raw_path=raw_path, out_dir=tmp_path / "filtered", chunks_dir=chunks_dir,
-        judge_model="mock", llm=_mock_judge_llm,
-    )
-    kept = [QAItem.model_validate_json(l).qa_id
-            for l in out_path.read_text(encoding="utf-8").splitlines() if l]
-    assert sorted(kept) == ["base", "variant"]

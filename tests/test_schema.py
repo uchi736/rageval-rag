@@ -61,10 +61,11 @@ def test_unknown_aspect_rejected():
         _make_qa(aspect=["nonexistent_aspect"])
 
 
-def test_empty_aspect_allowed_for_kg_track():
-    """aspect is optional (KG-PoC track uses kg_query_type/kg_novelty instead)."""
-    qa = _make_qa(aspect=[])
+def test_empty_aspect_allowed_for_old_or_handwritten_data():
+    """aspect / category は既定で空リスト (旧データ・手書きデータを読むため)。"""
+    qa = _make_qa(aspect=[], category=[])
     assert qa.aspect == []
+    assert qa.category == []
 
 
 def test_all_aspects_round_trip():
@@ -85,79 +86,81 @@ def test_chunk_model():
     assert c.text == "hello"
 
 
-# ---------- 認定ゲートの記録欄 (2026-08-08 設計書「認定ゲート」節) ----------
+# ---------- 一般向けの問いの往復 (保存・読み込み) ----------
 
-def _kg_path(**overrides):
-    from rageval_rag.schema import KGPathProvenance
-    base = dict(
-        snapshot_id="snap1",
-        path_text="A -[R]-> B",
-        edges=[],
-        verifier_model="judge",
-        verified_at=datetime.now(),
+RAG_FIELDS = {
+    "qa_id", "question", "answer", "rationale", "category", "aspect",
+    "reasoning_complexity", "retrieval_difficulty", "source_structure", "explainability",
+    "retrieval_level", "answer_level", "difficulty_rationale", "business_scenario",
+    "rag_verification", "answer_grounding",
+    "generation", "filter_scores", "review_status", "reviewed_by", "reviewed_at",
+}
+
+
+def test_qaitem_fields_are_the_rag_fields():
+    """問いの項目は 5カテゴリ・25観点、診断の4軸、難易度、検証結果と運用メタだけ。"""
+    assert set(QAItem.model_fields) == RAG_FIELDS
+
+
+def _full_general_qa() -> QAItem:
+    """作問から検品・点検・実測までの欄をすべて埋めた一般向けの問い (手組み)。"""
+    from rageval_rag.schema import AnswerGrounding, RAGVerification
+    qa = _make_qa(
+        qa_id="auto_0123abcd",
+        question="点検記録の保存年限と、記録を残す様式はどう定められていますか",
+        answer="保存年限は5年で、様式第6号を用いる。",
+        rationale=[
+            Rationale(doc_id="規程A", chunk_id="規程A__c0003", page=2,
+                      text="点検の記録は5年間保存しなければならない。"),
+            Rationale(doc_id="様式集B", chunk_id="様式集B__c0010", page=7,
+                      text="点検記録は様式第6号による。"),
+        ],
+        category=["Integration"],
+        aspect=["multi_doc_reference"],
+        reasoning_complexity=ReasoningComplexity(multi_step=True, output_type="list"),
+        retrieval_difficulty=RetrievalDifficulty(multi_doc=True, multi_chunk=True),
+        source_structure=SourceStructure(tables_charts=True),
+        explainability=Explainability(evidence_strictness="multi-ref"),
+        retrieval_level="Hard",
+        answer_level="Medium",
+        business_scenario=None,
     )
-    base.update(overrides)
-    return KGPathProvenance(**base)
-
-
-def test_kg_path_certification_defaults():
-    """既定は「ゲート未適用」を表す (certified=True / 理由は空文字)。"""
-    kp = _kg_path()
-    assert kp.certified is True
-    assert kp.certification_reason == ""
-
-
-def test_old_kg_path_json_without_certification_still_loads():
-    """回帰: 認定欄を持たない既存 JSONL がそのまま読めること (後方互換)。"""
-    from rageval_rag.schema import KGPathProvenance
-    old_json = (
-        '{"snapshot_id": "snap1", "path_text": "A -[R]-> B", "edges": [],'
-        ' "verifier_model": "judge", "verified_at": "2026-08-01T00:00:00",'
-        ' "shape": "star", "source": "kg_covered"}'
+    qa.filter_scores = FilterScores(
+        answerability=4.5, leakage="pass", grounding=5.0, uniqueness=0.3,
+        difficulty_match="aligned", rationale_grounded=1.0,
     )
-    kp = KGPathProvenance.model_validate_json(old_json)
-    assert kp.certified is True
-    assert kp.certification_reason == ""
+    qa.answer_grounding = AnswerGrounding(
+        per_doc_sufficient={"規程A__c0003": False, "様式集B__c0010": False},
+        judge_model="judge", judge_raw="{}", verified_at=datetime(2026, 11, 27, 10, 0),
+    )
+    qa.rag_verification = RAGVerification(
+        top_k=10, retrieved_chunk_ids=["規程A__c0003"], retrieval_mode="hybrid_rerank",
+        retrieval_hit_doc=True, retrieval_hit_chunk=False, retrieval_hit_ratio=0.5,
+        retrieval_hit=True, rag_answer="5年", answer_match="partial", judge_raw="partial",
+        rag_model="gen", judge_model="judge", verified_at=datetime(2026, 11, 27, 10, 5),
+    )
+    qa.review_status = "accepted"
+    qa.reviewed_by = "reviewer"
+    qa.reviewed_at = datetime(2026, 11, 27, 11, 0)
+    return qa
 
 
-def test_kg_path_certification_round_trip():
-    from rageval_rag.schema import KGPathProvenance
-    kp = _kg_path(certified=False, certification_reason="要素チャンクが全て top-10 に揃う")
-    loaded = KGPathProvenance.model_validate_json(kp.model_dump_json())
-    assert loaded.certified is False
-    assert "top-10" in loaded.certification_reason
+def test_full_general_item_round_trips_through_jsonl(tmp_path):
+    qa = _full_general_qa()
+    path = tmp_path / "batch.jsonl"
+    path.write_text(qa.model_dump_json() + "\n", encoding="utf-8")
+    loaded = [QAItem.model_validate_json(l)
+              for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert loaded == [qa]
+    assert loaded[0].rationale[1].evidence_unit() == "様式集B__c0010"
+    assert loaded[0].rag_verification.answer_match == "partial"
 
 
-# ---------- 出題元コーパスと関係の種類の明示札 (2026-11-13 設計書2章・5章) ----------
-
-def test_corpus_and_relation_category_default_to_none():
-    qa = _make_qa()
-    assert qa.corpus is None
-    assert qa.kg_relation_category is None
-
-
-def test_old_qa_json_without_new_fields_still_loads():
-    """回帰: corpus / kg_relation_category を持たない既存 JSONL がそのまま読めること。"""
-    old = _make_qa().model_dump(mode="json")
-    old.pop("corpus")
-    old.pop("kg_relation_category")
+def test_unknown_fields_in_old_jsonl_are_ignored():
+    """旧版が書いた余分な欄があっても読み込める (欄は捨てる)。"""
     import json
+    old = _make_qa().model_dump(mode="json")
+    old["legacy_field"] = {"anything": 1}
     loaded = QAItem.model_validate_json(json.dumps(old, ensure_ascii=False))
-    assert loaded.corpus is None
-    assert loaded.kg_relation_category is None
-
-
-def test_corpus_and_relation_category_round_trip():
-    qa = _make_qa(corpus="synthetic", kg_relation_category="identity")
-    loaded = QAItem.model_validate_json(qa.model_dump_json())
-    assert loaded.corpus == "synthetic"
-    assert loaded.kg_relation_category == "identity"
-
-
-@pytest.mark.parametrize("field,value", [
-    ("corpus", "rules"),                     # 引退した就業規則などの値は通さない
-    ("kg_relation_category", "structural"),  # 6種に無い札は通さない
-])
-def test_new_fields_reject_values_outside_the_table(field, value):
-    with pytest.raises(ValidationError):
-        _make_qa(**{field: value})
+    assert "legacy_field" not in loaded.model_dump()
+    assert loaded.qa_id == "qa_0001"

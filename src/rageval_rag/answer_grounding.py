@@ -9,7 +9,7 @@ Multi-doc corpora (plant) keep doc-level units for old data; single-doc
 corpora (モデル就業規則) set chunk_id so leave-one-out operates per chunk.
 
 If yes for *some* unit → that unit is unnecessary (per_doc_sufficient[u] = True).
-If yes for *all* units → the answer is single-unit-reproducible → not 本丸.
+If no for *all* units → every evidence unit is required (全根拠必須).
 
 We persist `qa.answer_grounding` to mark whether this QA passed the
 leave-one-out test (i.e. every unit returned sufficient=False).
@@ -23,7 +23,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Optional
 
 from .evidence import normalize_doc_id
 from .llm import LLMError, _parse_json, generate as llm_generate
@@ -93,7 +93,7 @@ def judge_one_doc(
         # only this doc → hiding it leaves nothing → not sufficient
         return False, "(no remaining rationale after hiding this doc)"
     # NOTE: judge が落ちた場合は None を返す (呼び出し側が errors に積む)。
-    # False (= この根拠は必須) に倒すと、障害がそのまま本丸認定になってしまう。
+    # False (= この根拠は必須) に倒すと、障害がそのまま全根拠必須の判定になってしまう。
 
     prompt = (
         judge_section
@@ -114,8 +114,8 @@ def judge_one_doc(
         return sufficient, json.dumps(data, ensure_ascii=False)
     except (LLMError, json.JSONDecodeError) as e:
         print(f"[answer-grounding] {qa.qa_id} judge failed for {hidden_doc_id}: {e}")
-        # 判定不能。False (= この根拠は必須) に倒すと障害が本丸認定に化けるので
-        # None を返し、呼び出し側で errors に積む。
+        # 判定不能。False (= この根拠は必須) に倒すと障害が全根拠必須の判定に
+        # 化けるので None を返し、呼び出し側で errors に積む。
         return None, f"(judge error: {e})"
 
 
@@ -156,156 +156,21 @@ def is_all_docs_required(ag: AnswerGrounding) -> bool:
     """全 doc が「伏せたら answer が決まらない」(= 全 doc 必須) と判定された場合のみ True。
 
     per_doc_sufficient[d] = True は「d を伏せても残りで answer が決まる」(= d は不要)。
-    本丸の必要条件は「どの doc を伏せても answer が決まらない」= 全 doc 値が False。
+    全根拠必須の条件は「どの doc を伏せても answer が決まらない」= 全 doc 値が False。
 
     判定できなかった単位が1つでもある (errors) 場合は False。障害を「必須」と
-    読み替えて本丸を水増ししないため。
+    読み替えて全根拠必須の問いを水増ししないため。
     """
     if not ag.per_doc_sufficient or ag.errors:
         return False
     return not any(ag.per_doc_sufficient.values())
 
 
-# ---------------- LOO 降格の可否 (型別定義表の1列) ----------------
-# 設計書「型別定義表」の LOO 列に対応する。降格の可否を型ごとに1箇所で持ち、
-# demote_single_unit / demote_if_not_required の両方がここだけを見る
-# (2026-08-08: 型リストが手書きで第4の型語彙になっており、型を足しても
-#  無言で降格対象から漏れていた)。
-# True = leave-one-out の結果しだいで single_fact へ降格してよい型。
-LOO_DEMOTABLE_BY_TYPE: dict[str, bool] = {
-    "single_fact":         False,  # 降格先そのもの
-    "multi_hop":           True,
-    "aggregation":         True,
-    "traceability":        True,
-    "negation_exhaustive": True,
-    # 合成の雛形でだけ作る型 (2026-11-13)。正解は生成器の表から決定論的に組み、
-    # 母集合の全要素・旧版と現行の両方が根拠に要るので LOO では動かさない
-    # (設計書 型別定義表の LOO 列「しない」)。
-    "set_difference":      False,
-    "versioning":          False,
-}
-
-# 降格を見送った履歴の見出し。同じ理由を何度も書き足さないための目印でもある。
-_SKIP_MARK = "[降格見送り"
-
-
-class LOODemotionPolicy(NamedTuple):
-    """LOO 降格を掛けてよいか、掛けない場合はその理由と記録の要否。"""
-
-    allowed: bool
-    reason: str = ""
-    # 型の仕様どおりに掛けなかった (single_fact 等) 場合は記録しない。
-    # 型と無関係な事情で掛けなかった場合だけ、後から理由を辿れるように残す。
-    record: bool = False
-
-
-def loo_demotion_policy(qa: QAItem) -> LOODemotionPolicy:
-    """この QA に leave-one-out の降格を掛けてよいかを型別表から決める。
-
-    KG 経路由来 (kg_path 付き) の QA は型が素材の構造で決まっており自己申告でない。
-    型の確定は実測を持つ rag_verify.certify_kg_items (認定ゲート) が行うので、
-    LOO では動かさない — 連鎖型は回答の固有値が終端チャンクに集中するため LOO が
-    始点側を「不要」と誤判定し (2026-08-01 実測 17/18)、negation_exhaustive は
-    除外条項1チャンクが正規の形なので単位1つでも実態と矛盾しない
-    (2026-08-04: v3 の negation 5問が single_fact に誤変換された事故)。
-    """
-    if qa.kg_path is not None:
-        return LOODemotionPolicy(
-            False,
-            "KG 経路由来のため LOO では型を動かさない (確定は rag-verify の認定ゲート)",
-            record=True,
-        )
-    qt = qa.kg_query_type
-    if qt is None:
-        # general トラックの QA。KG の型を持たないので降格の対象そのものが無い。
-        return LOODemotionPolicy(False, "kg_query_type が無い (KG-PoC トラック外)")
-    if qt not in LOO_DEMOTABLE_BY_TYPE:
-        # 型を足して表を直し忘れた場合。黙って対象外にせず理由を残す。
-        return LOODemotionPolicy(
-            False, f"LOO 降格可否の表に無い型 ({qt or '未設定'}) のため降格しない",
-            record=True,
-        )
-    if not LOO_DEMOTABLE_BY_TYPE[qt]:
-        return LOODemotionPolicy(False, f"{qt} は LOO 降格の対象外")
-    return LOODemotionPolicy(True)
-
-
-def _record_demotion_skipped(qa: QAItem, trigger: str, policy: LOODemotionPolicy) -> None:
-    """降格の条件は満たしたが掛けなかった、という判断を difficulty_rationale に残す。"""
-    if not policy.record or not policy.reason:
-        return
-    note = f"{_SKIP_MARK} {datetime.now():%Y-%m-%d}] {trigger}が、{policy.reason}"
-    if policy.reason in qa.difficulty_rationale:
-        return   # 再実行で同じ理由を積み上げない
-    qa.difficulty_rationale = (qa.difficulty_rationale + " / " + note).strip(" /")
-
-
-def demote_single_unit(qa: QAItem) -> bool:
-    """根拠単位が1つしかない複数根拠型 (multi_hop 等) を single_fact に降格する。
-
-    leave-one-out は根拠単位が2つ以上ないと検査できないため、単位1つの
-    multi_hop 表示はここで機械的に実態へ合わせる (決定論・LLM不要)。
-    掛けてよいかの判断は loo_demotion_policy (型別表) に委ねる。
-    """
-    units = list(dict.fromkeys(r.evidence_unit() for r in qa.rationale))
-    if len(units) >= 2:
-        return False
-    policy = loo_demotion_policy(qa)
-    if not policy.allowed:
-        _record_demotion_skipped(qa, "根拠単位が1つだった", policy)
-        return False
-    old = qa.kg_query_type
-    qa.kg_query_type = "single_fact"
-    note = (f"[降格 {datetime.now():%Y-%m-%d}] 根拠単位が1つのため {old}→single_fact "
-            f"(複数根拠を要する型の表示と実態の矛盾)")
-    qa.difficulty_rationale = (qa.difficulty_rationale + " / " + note).strip(" /")
-    return True
-
-
-def required_unit_count(ag: AnswerGrounding) -> int:
-    """伏せると answer が決まらなくなる根拠単位の数 (= 本当に必要な根拠の数)。"""
-    return sum(1 for v in ag.per_doc_sufficient.values() if not v)
-
-
-def demote_if_not_required(qa: QAItem) -> bool:
-    """leave-one-out の結果、実際に必要な根拠が1つ以下なら single_fact に降格する。
-
-    「multi_hop を名乗るが実質1チャンクで解ける」問い (plant_v15 で 13/25) を
-    ラベルごと実態に合わせる。
-
-    2026-08-01: 以前は「1単位でも不要と判定されたら降格」だったため、3根拠中
-    1つが冗長なだけで残り2つが必須の問い (正真正銘のマルチホップ) まで
-    single_fact に落ちていた。**必須単位が2つ以上残るなら型は維持**する。
-    判定できなかった単位がある場合は降格しない (根拠不足のまま型を変えない)。
-    降格の履歴は difficulty_rationale に残す。Returns True if demoted.
-    掛けてよいかの判断は loo_demotion_policy (型別表) に委ねる。
-    """
-    ag = qa.answer_grounding
-    if ag is None or not ag.per_doc_sufficient or len(ag.per_doc_sufficient) < 2:
-        return False
-    if ag.errors:
-        return False
-    n_required = required_unit_count(ag)
-    if n_required >= 2:
-        return False  # 実態としてまだ複数根拠を要する
-    policy = loo_demotion_policy(qa)
-    if not policy.allowed:
-        _record_demotion_skipped(
-            qa, f"leave-one-out で必要な根拠が {n_required} 件だった", policy)
-        return False
-    old = qa.kg_query_type
-    qa.kg_query_type = "single_fact"
-    note = (f"[降格 {datetime.now():%Y-%m-%d}] leave-one-out で必要な根拠が "
-            f"{n_required} 件だったため {old}→single_fact")
-    qa.difficulty_rationale = (qa.difficulty_rationale + " / " + note).strip(" /")
-    return True
-
-
 def sync_retrieval_difficulty(qa: QAItem) -> bool:
     """rationale の実態から multi_doc / multi_chunk を計算し直す。
 
-    降格しても kg_query_type しか変わらず、retrieval_difficulty が
-    生成時のまま古い値で残る問題への対応。
+    retrieval_difficulty は生成時のチャンク組成から付くので、生成 LLM が根拠を
+    縮めた場合などに実態と食い違う。根拠の実態に合わせ直す。
     """
     # doc_id 欄に chunk_id が書かれることがあるので必ず正規化する。
     # 正規化を忘れると同一文書の2チャンクを別文書と数え multi_doc=True を誤付与する。
@@ -325,12 +190,13 @@ def grounding_batch(
     prompt_path: Path | None = None,
     llm: LLMCaller | None = None,
     out_path: Path | None = None,
-    demote: bool = False,
+    sync_difficulty: bool = False,
 ) -> Path:
     """Run AnswerGrounding for every QA in a JSONL file.
 
     out_path が in_path と同じなら in-place 更新 (先に全読みしてから書く)。
-    demote=True なら全根拠必須が不成立の複数根拠 QA を single_fact に降格する。
+    sync_difficulty=True なら retrieval_difficulty の multi_doc / multi_chunk を
+    根拠の実態から計算し直す (pipeline は常に有効)。
     """
     prompt_path = prompt_path or Path(DEFAULT_PROMPT)
     _, body = load_prompt(str(prompt_path))
@@ -352,7 +218,6 @@ def grounding_batch(
     total = 0
     all_required = 0
     single_doc = 0
-    demoted = 0
     n_failed = 0
     for qa in qas:
         doc_ids = list(dict.fromkeys(r.evidence_unit() for r in qa.rationale))
@@ -365,8 +230,6 @@ def grounding_batch(
                 verified_at=datetime.now(),
             )
             single_doc += 1
-            if demote and demote_single_unit(qa):
-                demoted += 1
         else:
             qa.answer_grounding = grounding_for_qa(
                 qa,
@@ -378,9 +241,7 @@ def grounding_batch(
                 n_failed += 1
             elif is_all_docs_required(qa.answer_grounding):
                 all_required += 1
-            elif demote and demote_if_not_required(qa):
-                demoted += 1
-        if demote:
+        if sync_difficulty:
             sync_retrieval_difficulty(qa)
         total += 1
         mark = "*" if qa.answer_grounding and is_all_docs_required(qa.answer_grounding) else " "
@@ -392,8 +253,8 @@ def grounding_batch(
         for qa in qas:
             fout.write(qa.model_dump_json() + "\n")
     print(f"[answer-grounding] done: total={total} all_required={all_required} "
-          f"single_doc={single_doc} demoted={demoted} → {out_path}")
+          f"single_doc={single_doc} → {out_path}")
     if n_failed:
         print(f"[answer-grounding] WARNING: {n_failed} 件で judge が判定できず、"
-              f"本丸 (全根拠必須) とは認めていません")
+              f"全根拠必須とは認めていません")
     return out_path

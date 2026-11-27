@@ -53,50 +53,6 @@ def _mock_llm(**kwargs):
     return json.dumps(qa, ensure_ascii=False)
 
 
-def test_parse_kg_mix_valid():
-    from rageval_rag.generate import parse_kg_mix
-    out = parse_kg_mix("multi_hop:unknown_relation=5, traceability:procedural_relation=3")
-    assert out == [
-        ("multi_hop", "unknown_relation", 5),
-        ("traceability", "procedural_relation", 3),
-    ]
-
-
-def test_parse_kg_mix_invalid_query_type():
-    import pytest
-    from rageval_rag.generate import parse_kg_mix
-    with pytest.raises(ValueError, match="unknown kg_query_type"):
-        parse_kg_mix("invalid_qt:unknown_relation=5")
-
-
-def test_parse_kg_mix_invalid_format():
-    import pytest
-    from rageval_rag.generate import parse_kg_mix
-    with pytest.raises(ValueError, match="format"):
-        parse_kg_mix("multi_hop unknown_relation 5")
-
-
-def test_build_kg_cell_queue_with_mix():
-    import random
-    from rageval_rag.generate import _build_kg_cell_queue
-    mix = [("multi_hop", "unknown_relation", 3), ("traceability", "procedural_relation", 2)]
-    queue = _build_kg_cell_queue(5, mix, random.Random(0))
-    assert len(queue) == 5
-    assert queue.count(("multi_hop", "unknown_relation")) == 3
-    assert queue.count(("traceability", "procedural_relation")) == 2
-
-
-def test_build_kg_cell_queue_equal_default():
-    import random
-    from rageval_rag.generate import _build_kg_cell_queue
-    queue = _build_kg_cell_queue(15, None, random.Random(0))
-    assert len(queue) == 15
-    # 15 cells × 1 each
-    from collections import Counter
-    counts = Counter(queue)
-    assert all(v == 1 for v in counts.values())
-
-
 def test_detect_fabricated_terms_flags_neologism():
     from rageval_rag.generate import detect_fabricated_terms
     from rageval_rag.schema import Chunk
@@ -518,8 +474,8 @@ def test_aspect_examples_have_no_retired_corpus_vocabulary():
 def test_aspect_good_examples_are_not_exam_style():
     """良い問いの例に命令形の試験文体が戻ったら落ちる。
 
-    kg 系プロンプトは「〜を答えよ」等を禁じており、general トラックの作問例だけが
-    逆向きに誘導していた。良い例は実務者の依頼文で書く。
+    作問例が「〜を答えよ」等の試験文体を含むと、作問がそちらへ誘導される。
+    良い例は実務者の依頼文で書く。
     """
     from rageval_rag.aspects import load_aspect_examples
 
@@ -594,103 +550,39 @@ def test_generate_batch_with_mock_llm(tmp_path: Path, monkeypatch):
         assert "anchors=" in qa.answer
 
 
-# ---------------- 2026-08-08 監査 rank 25: 素材キーの対応表 ----------------
-
-def test_kg_sampler_keys_cover_all_cells():
-    """5型×3未知性の全セルが表に載っていること (裸の else で multi_hop 素材へ倒さない)。
-
-    合成の雛形でだけ作る型 (SYNTH_ONLY_QUERY_TYPES) は generate で作らないので
-    表に載せない (2026-11-13)。
-    """
-    from rageval_rag.generate import (
-        GENERATABLE_KG_QUERY_TYPES, KG_SAMPLER_KEYS, kg_sampler_key,
-    )
-    from rageval_rag.tracks.kg_poc import (
-        ALL_KG_NOVELTY, ALL_KG_QUERY_TYPES, SYNTH_ONLY_QUERY_TYPES,
-    )
-    generatable = [qt for qt in ALL_KG_QUERY_TYPES if qt not in SYNTH_ONLY_QUERY_TYPES]
-    assert list(GENERATABLE_KG_QUERY_TYPES) == generatable
-    cells = {(qt, nov) for qt in generatable for nov in ALL_KG_NOVELTY}
-    assert set(KG_SAMPLER_KEYS) == cells
-    for qt, nov in cells:
-        assert kg_sampler_key({"kg_query_type": qt, "kg_novelty": nov})
-
-
-def test_default_cell_queue_excludes_synth_only_types():
-    """既定の等分配分に合成専用の型が混ざらないこと (15 セルのまま)。"""
-    import random
-    from rageval_rag.generate import _build_kg_cell_queue
-    from rageval_rag.tracks.kg_poc import SYNTH_ONLY_QUERY_TYPES
-    queue = _build_kg_cell_queue(30, None, random.Random(0))
-    assert len(queue) == 30
-    assert len(set(queue)) == 15
-    assert not {qt for qt, _ in queue} & set(SYNTH_ONLY_QUERY_TYPES)
-
-
-@pytest.mark.parametrize("qt", ["set_difference", "versioning"])
-def test_parse_kg_mix_rejects_synth_only_types(qt):
-    """--mix で合成専用の型を指定したら、理由の分かる ValueError で止める。"""
-    from rageval_rag.generate import parse_kg_mix
-    with pytest.raises(ValueError, match="合成の雛形でだけ作る型"):
-        parse_kg_mix(f"{qt}:unknown_relation=3")
-
-
-def test_kg_sampler_key_single_fact_is_not_quantitative():
-    """回帰: single_fact が既存観点 quantitative_calc を流用して素材を数量系へ
-    絞っていた (chunks_plant 3175→1407)。専用キーを引くこと。"""
-    from rageval_rag.generate import kg_sampler_key
-    from rageval_rag.sampling import ASPECT_COMPATIBILITY
-    for nov in ("unknown_term", "unknown_relation", "procedural_relation"):
-        key = kg_sampler_key({"kg_query_type": "single_fact", "kg_novelty": nov})
-        assert key == "kg_single_fact"
-        assert key in ASPECT_COMPATIBILITY   # 素通りの既定に頼らず明示登録されている
-
-
-def test_kg_sampler_key_unregistered_cell_fails_closed():
-    """表に無いセルは黙って multi_hop の素材で作らず落とすこと。"""
-    import pytest
-    from rageval_rag.generate import kg_sampler_key
-    with pytest.raises(ValueError, match="未登録"):
-        kg_sampler_key({"kg_query_type": "新型", "kg_novelty": "unknown_term"})
-
-
-def test_kg_sampler_keys_point_to_registered_material_keys():
-    """表の値が sampling 側に登録済みの素材キーであること (綴りずれの検出)。"""
-    from rageval_rag.generate import KG_SAMPLER_KEYS
-    from rageval_rag.sampling import ASPECT_COMPATIBILITY
-    for key in set(KG_SAMPLER_KEYS.values()):
-        assert key in ASPECT_COMPATIBILITY, key
-
-
 # ---------------- 2026-08-08 監査 rank 15/26: 早期棄却の位置差と対象戦略 ----------------
 
-def test_early_skip_reason_uses_strategy_gap():
+def test_early_skip_reason_uses_strategy_gap(monkeypatch):
     """同一文書内の遠隔対の合否が、戦略側の位置差 (唯一の出所) で決まること。
 
     回帰: 生成本体に直値 10 が写されており、戦略表側だけ動かすと「素材選びは
-    通したのに生成が黙って捨てる」が起きていた。
+    通したのに生成が黙って捨てる」が起きていた。同一文書の遠隔対を認める戦略
+    (min_same_doc_gap を持つ ReferenceFollow) を一時的に登録して確かめる。
     """
     import rageval_rag.sampling as sampling
     from rageval_rag.generate import early_skip_reason
-    gap = sampling.same_doc_gap_for("reference_follow")
+    gap = 10
+    table = dict(sampling.ASPECT_STRATEGIES)
+    table["遠隔可の戦略"] = sampling.ReferenceFollow(
+        n=2, force_distinct_doc=True, min_same_doc_gap=gap, requires_multi_doc=True,
+    )
+    monkeypatch.setattr(sampling, "ASPECT_STRATEGIES", table)
     near = [_mk_chunk_v21("d", 0, "t"), _mk_chunk_v21("d", gap - 1, "t")]
     far = [_mk_chunk_v21("d", 0, "t"), _mk_chunk_v21("d", gap, "t")]
-    assert early_skip_reason("reference_follow", near) == f"単一doc・位置差 {gap - 1} < {gap}"
-    assert early_skip_reason("reference_follow", far) is None
-    original = gap
-    try:
-        sampling.set_min_same_doc_gap(gap - 1)
-        # 戦略側を緩めたら生成側も同時に緩む (三重管理の解消)
-        assert early_skip_reason("reference_follow", near) is None
-    finally:
-        sampling.set_min_same_doc_gap(original)
+    assert early_skip_reason("遠隔可の戦略", near) == f"単一doc・位置差 {gap - 1} < {gap}"
+    assert early_skip_reason("遠隔可の戦略", far) is None
+    # 戦略側を緩めたら生成側も同時に緩む (二重管理にしない)
+    table["遠隔可の戦略"] = sampling.ReferenceFollow(
+        n=2, force_distinct_doc=True, min_same_doc_gap=gap - 1, requires_multi_doc=True,
+    )
+    assert early_skip_reason("遠隔可の戦略", near) is None
 
 
 def test_early_skip_reason_strata_are_distinguished():
     """捨てた理由が層別に分かれること (閾値のせいか素材不良かを切り分けるため)。"""
     from rageval_rag.generate import early_skip_reason
     single = [_mk_chunk_v21("d", 0, "t")]
-    assert early_skip_reason("reference_follow", single) == "単一doc・アンカー1件"
+    assert early_skip_reason("multi_doc_reference", single) == "単一doc・アンカー1件"
     # 同一文書の遠隔対を認めない戦略 (min_same_doc_gap なし) は位置差では救わない
     pair = [_mk_chunk_v21("d", 0, "t"), _mk_chunk_v21("d", 999, "t")]
     assert early_skip_reason("multi_doc_reference", pair) == "単一doc・同一文書の遠隔対を認めない戦略"
@@ -726,40 +618,9 @@ def test_generate_batch_reports_dropped_counts(tmp_path, monkeypatch, capsys):
     assert "同一文書内の遠隔参照とみなす位置差" in out
 
 
-# ---------------- v2.1: 接続根拠ブロック ----------------
+# ---------------- 試験用のチャンク ----------------
 
 def _mk_chunk_v21(doc, pos, text, refs=None, sect=None):
     from rageval_rag.schema import Chunk
     return Chunk(chunk_id=f"{doc}__c{pos:04d}", doc_id=doc, page=None, text=text,
                  position=pos, section_path=sect or [], references=refs or [])
-
-
-def test_describe_join_ledger_and_standard_and_alias():
-    from rageval_rag.sampling import CrossDocPolicy
-    a = _mk_chunk_v21("law_a", 0, "JIS B 1083 に従う", refs=["JIS B 1083"])
-    b = _mk_chunk_v21("law_b", 0, "JIS B 1083 第3表", refs=["JIS B 1083"])
-    assert "規格" in CrossDocPolicy().describe_join(a, b)
-    c = _mk_chunk_v21("law_c", 0, "ボイラー則第百一条に掲げる者")
-    d = _mk_chunk_v21("boiler", 0, "第百一条 一級ボイラー技士…")
-    pol = CrossDocPolicy(doc_aliases={"boiler": ["ボイラー則"]})
-    assert "名指し" in pol.describe_join(c, d)
-    pol2 = CrossDocPolicy(allowed_chunk_pairs={frozenset((a.chunk_id, d.chunk_id))})
-    assert "台帳" in pol2.describe_join(a, d)
-    assert CrossDocPolicy().describe_join(c, d) is None  # 根拠なしは None
-
-
-def test_connection_block_rendered(monkeypatch):
-    import rageval_rag.sampling as sampling
-    from rageval_rag.generate import _format_connection_block
-    monkeypatch.setattr(sampling, "CROSS_DOC_POLICY",
-                        sampling.CrossDocPolicy(doc_aliases={"boiler": ["ボイラー則"]}))
-    a = _mk_chunk_v21("law_c", 0, "ボイラー則第百一条に掲げる者", refs=["第101条"])
-    b = _mk_chunk_v21("boiler", 0, "第百一条 一級ボイラー技士…")
-    block = _format_connection_block([a, b])
-    assert "接続根拠" in block and "名指し" in block and "connection" in block
-    # 同一文書の遠隔参照
-    c1 = _mk_chunk_v21("d", 0, "第100条の規定を準用する", refs=["第100条"])
-    c2 = _mk_chunk_v21("d", 20, "第100条 省令第63条に…")
-    block2 = _format_connection_block([c1, c2])
-    assert "同一文書内の遠隔参照" in block2 and "第100条" in block2
-    assert _format_connection_block([c1]) == ""

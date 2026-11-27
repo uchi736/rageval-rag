@@ -176,28 +176,6 @@ def legacy_review_mirror_path(
     return reviewed_root(data_root, reviewed_dir) / Path(src).name
 
 
-def find_review_mirror(src: Path) -> Optional[Path]:
-    """src に対して load_items が差し替えて読むミラーがあれば返す (無ければ None)。
-
-    data 置き場は src の祖先のうち reviewed/ を直下に持つ最も近いものとみなす。
-    `rageval-rag certify` は元ファイルだけを書き換えるので、ミラーがあると Web 版
-    (ミラーを読む) と Streamlit 版 (元ファイルを読む) で状態が食い違う。CLI が
-    これで警告を出す (2026-11-14)。差し替えの規則は load_items と同じ。
-    """
-    src = Path(src).resolve()
-    for root in src.parents:
-        if not (root / REVIEWED_DIR_NAME).is_dir():
-            continue
-        mirror = review_mirror_path(root, src)
-        if mirror == src:
-            return None
-        if mirror.exists():
-            return mirror
-        legacy = legacy_review_mirror_path(root, src)
-        return legacy if legacy.exists() else None
-    return None
-
-
 def load_items(data_root: Path, rel: str) -> dict[str, Any]:
     """QA を読み込んで JSON 化する。
 
